@@ -1,0 +1,180 @@
+import { imageSize } from "image-size";
+import { safeFetch, normaliseStoreUrl, BlockedUrlError, type FetchOptions, type FetchResult } from "./safe-fetch.ts";
+import * as X from "./extract.ts";
+import * as R from "./rules.ts";
+import type { Finding, Page, Product, ScanResult } from "./types.ts";
+
+export interface ScanOptions { budgetMs?: number; allowTestHost?: string }
+
+const KINDS: [string, RegExp, RegExp][] = [
+  // kind, words in the address, words in the link text
+  ["refund", /(?:refund|return)s?(?:[-_/]|$|\?)|returns?-?(?:and|&)?-?(?:refunds?|exchanges?)|widerruf|retour|devolu/i, /\b(?:returns?|refunds?|exchanges?)\b|widerruf|retours?|devoluciones/i],
+  ["shipping", /shipping|deliver(?:y|ies)|versand|livraison|envios?/i, /\b(?:shipping|delivery|postage)\b|versand|livraison|env[ií]os?/i],
+  ["privacy", /privacy|datenschutz|confidentialit|privacidad/i, /\bprivacy\b|datenschutz|confidentialit|privacidad/i],
+  ["terms", /terms(?:-|_|\/|$)|conditions|tos(?:\/|$)|agb(?:\/|$)|cgv/i, /\bterms\b|\bconditions\b|\bAGB\b|\bCGV\b/i],
+  ["contact", /contact(?:-|_|\/|$)|contact-?us|kontakt|contacto/i, /\bcontact\b|get in touch|kontakt|contacto/i],
+];
+const SHOPIFY_PATHS: Record<string, string[]> = {
+  refund: ["/policies/refund-policy"], shipping: ["/policies/shipping-policy"], privacy: ["/policies/privacy-policy"],
+  terms: ["/policies/terms-of-service"], contact: ["/pages/contact", "/policies/contact-information"],
+};
+const COMMON_PATHS: Record<string, string[]> = {
+  refund: ["/refund_returns/", "/returns/", "/refund-policy/"], shipping: ["/shipping/", "/shipping-policy/"],
+  privacy: ["/privacy-policy/"], terms: ["/terms-and-conditions/", "/terms/"], contact: ["/contact/", "/contact-us/"],
+};
+
+async function pool<T, U>(items: T[], size: number, fn: (t: T) => Promise<U>): Promise<U[]> {
+  const out: U[] = new Array(items.length);
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, async () => { while (i < items.length) { const n = i++; out[n] = await fn(items[n]); } }));
+  return out;
+}
+
+const looksBlocked = (r: FetchResult) =>
+  /just a moment|attention required|checking your browser|verify you are human|access denied|request unsuccessful/i.test(r.text.slice(0, 6000)) && X.visibleText(r.text).length < 1500
+  || Boolean(r.headers["cf-mitigated"]);
+
+export async function scanStore(input: string, options: ScanOptions = {}): Promise<ScanResult> {
+  const started = Date.now();
+  const deadline = started + (options.budgetMs ?? 25_000);
+  const test = options.allowTestHost;
+  const origin0 = test ? new URL(input) : normaliseStoreUrl(input);
+  const fo: FetchOptions = { deadline, allowTestHost: test };
+  const result: ScanResult = {
+    store: origin0.host, platform: "other", checkedAt: new Date().toISOString(), seconds: 0, status: "completed",
+    counts: { problem: 0, improve: 0, confirm: 0 }, findings: [], passed: [], notChecked: [], coverage: { pages: 0, products: 0, images: 0 },
+  };
+  const stop = (reasonCode: string, reason: string): ScanResult => ({ ...result, status: "could_not_check", reasonCode, reason, seconds: Math.round((Date.now() - started) / 100) / 10 });
+  const get = async (u: string, o: FetchOptions = {}): Promise<FetchResult | null> => { try { return await safeFetch(u, { ...fo, ...o }); } catch { return null; } };
+
+  // ---- Home page ----
+  let home: FetchResult;
+  try { home = await safeFetch(origin0, fo); }
+  catch (e) {
+    if (e instanceof BlockedUrlError) return stop("address_not_allowed", e.message);
+    const code = String((e as any)?.code ?? "");
+    if (code === "ENOTFOUND" || code === "EAI_AGAIN") return stop("not_found", "We could not find a website at that address.");
+    if (/CERT|SSL|TLS|ALTNAME/i.test(code)) return stop("bad_certificate", "The store's security certificate is not valid, so shoppers may see a warning instead of your store.");
+    return stop("no_answer", "The store did not answer in time. Try again in a few minutes.");
+  }
+  const homeUrl = home.url, origin = new URL(homeUrl).origin;
+  result.store = new URL(homeUrl).host;
+  if (looksBlocked(home) || home.status === 403 || home.status === 429) return stop("blocked", "The store's security settings blocked our check, so we cannot judge it.");
+  if (home.status >= 400) return stop("store_error", `The home page answers with error ${home.status}.`);
+  const html = home.text;
+  if (/\/password\/?(?:$|\?)/.test(homeUrl) || /<form[^>]+action="\/password"/i.test(html) && X.links(html, homeUrl).length < 15)
+    return stop("password_page", "The store is behind a password page, so Google and shoppers cannot see it either.");
+
+  if (/cdn\.shopify\.com|Shopify\.(?:theme|shop)|\/cdn\/shop\//.test(html) || home.headers["x-shopid"] || /shopify/i.test(home.headers["powered-by"] ?? "")) result.platform = "shopify";
+  else if (/\/plugins\/woocommerce\/|woocommerce-(?:page|no-js)|wc-block/i.test(html)) result.platform = "woocommerce";
+
+  const homeText = X.visibleText(html);
+  const homeLinks = X.links(html, homeUrl);
+  const lang = (/<html[^>]*\blang=["']?([a-z]{2})/i.exec(html)?.[1] ?? "en").toLowerCase();
+  const english = lang === "en";
+  if (!english) result.notChecked.push("The wording of your policies, because this version reads English only.");
+  // A page with little text and few links is probably drawn by JavaScript.
+  let reliable = homeText.length > 400 && homeLinks.length >= 8;
+
+  // ---- Policy and contact pages ----
+  const site = (h: string) => h.replace(/^www\./, "");
+  const pages: Page[] = [{ kind: "home", url: homeUrl, status: 200, text: homeText, html, linked: true }];
+  let missedPages = 0;
+  await pool(KINDS, 5, async ([kind, inPath, inText]) => {
+    const local = homeLinks.filter((l) => { const u = new URL(l.href); return site(u.host).endsWith(site(new URL(origin).host).split(".").slice(-2).join(".")) && !/\/(?:products?|collections?|blogs?|cart|account)\//i.test(u.pathname); });
+    const score = (l: X.Link) => (inPath.test(new URL(l.href).pathname) ? 2 : 0) + (inText.test(l.text) && l.text.length < 60 ? 2 : 0) + (/polic(?:y|ies)/i.test(l.href + l.text) ? 1 : 0);
+    const linked = local.map((l) => ({ l, s: score(l) })).filter((x) => x.s >= 2).sort((a, b) => b.s - a.s);
+    const tried = new Set<string>();
+    for (const { l } of linked.slice(0, 2)) {
+      const u = l.href.split("#")[0];
+      if (tried.has(u)) continue;
+      tried.add(u);
+      const r = await get(u);
+      if (!r || r.status === 403 || r.status === 429 || r.status >= 500 || looksBlocked(r)) { missedPages++; continue; }
+      pages.push({ kind, url: r.url, status: r.status, text: r.status === 200 ? X.mainText(r.text) : "", html: r.text, linked: true });
+      if (r.status === 200) return;
+    }
+    // Not linked. Look at the usual address so "missing" and "hard to find" are told apart.
+    const guesses = result.platform === "shopify" ? SHOPIFY_PATHS[kind] : COMMON_PATHS[kind];
+    for (const p of guesses) {
+      if (tried.has(origin + p)) continue;
+      const r = await get(origin + p, { timeoutMs: 5000 });
+      if (!r) { missedPages++; continue; }
+      if (r.status === 200 && new URL(r.url).pathname.replace(/\/$/, "").endsWith(p.replace(/\/$/, "").split("/").pop()!)) {
+        pages.push({ kind, url: r.url, status: 200, text: X.mainText(r.text), html: r.text, linked: false });
+        return;
+      }
+      if (r.status === 403 || r.status === 429 || r.status >= 500) missedPages++;
+    }
+  });
+  if (missedPages > 0) { reliable = false; result.notChecked.push("Some policy or contact pages did not load, so a page we call missing may exist."); }
+
+  // ---- Products ----
+  let products: Product[] = [];
+  if (result.platform === "shopify") {
+    const r = await get(`${origin}/products.json?limit=100`, { accept: "application/json", maxBytes: 6_000_000, timeoutMs: 10_000 });
+    if (r?.status === 200 && !r.truncated) try { products = X.shopifyProducts(JSON.parse(r.text), origin); } catch { /* not JSON */ }
+  } else if (result.platform === "woocommerce") {
+    const r = await get(`${origin}/wp-json/wc/store/v1/products?per_page=60`, { accept: "application/json", maxBytes: 6_000_000, timeoutMs: 10_000 });
+    if (r?.status === 200 && !r.truncated) try { products = X.wooProducts(JSON.parse(r.text)); } catch { /* not JSON */ }
+  }
+  if (!products.length) result.notChecked.push(result.platform === "other" ? "Your products. This version reads Shopify and WooCommerce catalogues." : "Your products, because the store's public catalogue did not open.");
+
+  // Shopify gives image sizes. For other stores, read just enough of a sample of files to learn theirs.
+  const unsized = products.flatMap((p) => p.images.slice(0, 1)).filter((i) => !i.width && /^https?:/.test(i.url)).slice(0, 24);
+  await pool(unsized, 6, async (img) => {
+    const r = await get(img.url, { accept: "image/*", range: "bytes=0-65535", maxBytes: 65_536, timeoutMs: 5000 });
+    if (r && (r.status === 200 || r.status === 206)) try { const d = imageSize(r.body); img.width = d.width; img.height = d.height; } catch { /* unknown format */ }
+  });
+
+  // ---- A few product pages ----
+  const candidates = products.filter((p) => p.url && p.price);
+  const sample = [...new Set([candidates[0], candidates[Math.floor(candidates.length / 2)], candidates.at(-1), candidates.find((p) => p.compareAt), candidates.find((p) => p.available === false)])].filter((p): p is Product => Boolean(p)).slice(0, 5);
+  const offers: R.PageOffer[] = [];
+  await pool(sample, 3, async (product) => {
+    const r = await get(product.url);
+    if (!r || r.status !== 200) return;
+    pages.push({ kind: "product", url: r.url, status: 200, text: X.visibleText(r.text), html: r.text, linked: true });
+    // Stores can show a converted currency by visitor location. Only compare like with like.
+    const rate = /Shopify\.currency\s*=\s*\{[^}]*"rate"\s*:\s*"?([\d.]+)/.exec(r.text)?.[1];
+    const comparable = result.platform === "shopify" ? rate !== undefined && Number(rate) === 1 : false;
+    offers.push({ product, url: product.url, offers: X.productOffers(r.text), comparable });
+  });
+  if (offers.length && !offers.some((o) => o.comparable)) result.notChecked.push("Whether prices in your page data match your store, because prices were shown in a converted or unknown currency.");
+
+  // ---- Judge ----
+  const contactPages = pages.filter((p) => p.status === 200 && p.kind !== "product").map((p) => ({ url: p.url, contact: X.contact(p.html, p.url) }));
+  const merged: X.Contact = {
+    emails: [...new Set(contactPages.flatMap((c) => c.contact.emails))], phones: [...new Set(contactPages.flatMap((c) => c.contact.phones))],
+    hasForm: pages.some((p, i) => p.kind === "contact" && p.status === 200 && X.contact(p.html, p.url).hasForm), hasAddress: contactPages.some((c) => c.contact.hasAddress),
+    social: [...new Set(contactPages.flatMap((c) => c.contact.social))],
+  };
+  const page = (k: string) => pages.find((p) => p.kind === k && p.status === 200);
+  const social = contactPages.flatMap((c) => c.contact.social.map((href) => ({ url: c.url, href })));
+  const groups: [string, Finding[]][] = [
+    ["Secure connection", R.httpsFinding(homeUrl)],
+    ["Policies are published and linked", R.policyFindings(pages, homeUrl, reliable)],
+    ...(english && page("refund") ? [["Return policy gives clear terms", R.returnContentFindings(page("refund"), english)] as [string, Finding[]], ["Return promises match the policy", R.returnPromiseFindings(pages)] as [string, Finding[]]] : []),
+    ...(english && page("shipping") ? [["Shipping policy gives delivery times", R.shippingContentFindings(page("shipping"), english)] as [string, Finding[]]] : []),
+    ["Contact details", R.contactFindings(merged, homeUrl, page("contact"), reliable)],
+    ["One business identity", R.emailConflictFindings(contactPages, new URL(origin).host)],
+    ["No unfinished text", R.placeholderFindings(pages)],
+    ["Social links", R.defaultSocialFindings([...new Map(social.map((s) => [s.href, s])).values()])],
+    ...(products.length ? [["Product images", R.imageFindings(products)], ["Product titles", R.titleFindings(products)], ["Prices", R.priceFindings(products)]] as [string, Finding[]][] : []),
+    ...(offers.length ? [["Product page data", R.offerFindings(offers)]] as [string, Finding[]][] : []),
+  ];
+  const rank = { problem: 0, improve: 1, confirm: 2 };
+  result.findings = groups.flatMap((g) => g[1]).sort((a, b) => rank[a.severity] - rank[b.severity] || Number(b.basis === "google_rule") - Number(a.basis === "google_rule"));
+  result.passed = groups.filter((g) => !g[1].length).map((g) => g[0]);
+  for (const f of result.findings) result.counts[f.severity]++;
+  if (!reliable && !missedPages) result.notChecked.push("This store draws its pages with JavaScript, so some text may be hidden from our check.");
+  result.coverage = { pages: pages.filter((p) => p.status === 200).length, products: products.length, images: products.reduce((n, p) => n + p.images.filter((i) => i.width).length, 0) };
+  result.seconds = Math.round((Date.now() - started) / 100) / 10;
+  return result;
+}
+
+/** What a free visitor may see: the counts and the three most serious findings. */
+export function freeView(r: ScanResult) {
+  const { findings, ...rest } = r;
+  return { ...rest, findings: findings.slice(0, 3), hidden: findings.slice(3).map((f) => ({ severity: f.severity })) };
+}
