@@ -116,3 +116,22 @@ test("real store: a small extra image ranks below a small main image", async () 
   const s = goodStore(); s["/products.json"] = { type: "application/json", body: JSON.stringify({ products: [product("tote", { images: [{ src: "a", width: 1600, height: 1600 }, { src: "b", width: 234, height: 234 }] })] }) };
   const r = await run(s); assert.deepEqual(ids(r), ["extra-images-too-small"]); assert.equal(r.findings.find((f) => f.id === "extra-images-too-small")!.severity, "improve");
 });
+test("real store: the time limit can sit in the FAQ while the returns page only links there", async () => {
+  const s = swap(goodStore(), "/", '/policies/refund-policy"', '/pages/returns"'); s["/"] = { body: (s["/"].body as string).replace("<footer>", '<footer><a href="/pages/faq">FAQ</a>') }; delete s["/policies/refund-policy"];
+  s["/pages/returns"] = { body: shell("<h1>Returns</h1><p>We want you to love your bag. Start a return online in a few clicks and we will take care of everything else for you. See our questions page for details of how it works.</p>") };
+  s["/pages/faq"] = { body: shell(`<h1>FAQ</h1><p>${long}</p>`) }; assert.deepEqual(ids(await run(s)), []);
+  s["/pages/faq"] = { body: shell("<h1>FAQ</h1><p>We have made bags for 30 days in a row. Our wax is natural and our workshop is open to visitors who book ahead by phone. " + "Every bag is sewn by hand and checked twice before it leaves us. ".repeat(6) + "Do you take returns? Ask us and we will gladly talk it through with you at any time.</p>" + "<p>Other questions about bags and care. </p>".repeat(12)) };
+  assert.deepEqual(ids(await run(s)), ["refund-policy-no-window"]);
+});
+test("real store: an unwritten Shopify policy page is not counted as a policy", async () => {
+  const s = swap(goodStore(), "/", /<a href="\/policies\/shipping-policy">.*?<\/a>/, ""); s["/policies/shipping-policy"] = { body: shell("<p>NEW! Free bowl set for new subscribers.</p>") };
+  assert.deepEqual(ids(await run(s)), ["shipping-policy-missing"]);
+});
+test("real store: sibling colours in the page data do not make a sold-out product look in stock", async () => {
+  const s = goodStore(); s["/products/pouch"] = { body: shell("x", { head: ld("18.00", "OutOfStock") + ld("18.00", "InStock") }) }; assert.deepEqual(ids(await run(s)), []);
+  s["/products/pouch"] = { body: shell("x", { head: ld("18.00", "InStock") }) }; assert.deepEqual(ids(await run(s)), ["stock-mismatch"]);
+});
+test("real store: a broken policy link is reported even when a second link works", async () => {
+  const s = swap(goodStore(), "/", '<a href="/policies/terms-of-service">Terms of service</a>', '<a href="/%22/pages/terms/%22">Terms</a><a href="/policies/terms-of-service">Terms of service</a>');
+  const r = await run(s); assert.deepEqual(ids(r), ["terms-policy-one-broken-link"]);
+});

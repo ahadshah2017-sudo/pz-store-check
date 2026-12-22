@@ -99,7 +99,7 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
     for (const [kind, , inText] of KINDS) if (kind !== "contact" && inText.test(l.text) && (u.host.endsWith(rootOf) || /return|loop|narvar|gorgias|zendesk|help|support|aftership|happyreturns|reshop|corso/i.test(u.host))) offsite[kind] ??= l.href;
   }
   await pool(KINDS, 5, async ([kind, inPath, inText]) => {
-    const local = homeLinks.filter((l) => { const u = new URL(l.href); return site(u.host) === site(new URL(origin).host) && !/\/(?:products?|collections?|blogs?|cart|account)\//i.test(u.pathname); });
+    const local = homeLinks.filter((l) => { const u = new URL(l.href); return site(u.host) === site(new URL(origin).host) && !/\/(?:products?|collections?|cart|account)\//i.test(u.pathname) && (!/\/blogs?\//i.test(u.pathname) || (inText.test(l.text) && l.text.length < 30)); });
     const score = (l: X.Link) => (inPath.test(new URL(l.href).pathname) ? 2 : 0) + (inText.test(l.text) && l.text.length < 60 ? 2 : 0) + (/polic(?:y|ies)/i.test(l.href + l.text) ? 1 : 0);
     const linked = local.map((l) => ({ l, s: score(l) })).filter((x) => x.s >= 2).sort((a, b) => b.s - a.s);
     const tried = new Set<string>();
@@ -120,7 +120,11 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
       const r = await get(origin + p, { timeoutMs: 5000 });
       if (!r) { missedPages++; continue; }
       if (r.status === 200 && new URL(r.url).pathname.replace(/\/$/, "").endsWith(p.replace(/\/$/, "").split("/").pop()!)) {
+        const native = /shopify-policy__container/.test(r.text);
+        // Shopify answers this address even when the policy was never written.
+        if (p.startsWith("/policies/") && !native) continue;
         const text = X.mainText(r.text);
+        if (text.length < 30) continue;
         const thin = pages.find((x) => x.kind === kind && x.status === 200);
         // The linked page was nearly empty. Judge the fuller copy, and keep the credit for having a link.
         if (thin && text.length > thin.text.length) Object.assign(thin, { url: r.url, text, html: r.text, native: true });
@@ -130,8 +134,15 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
       if (r.status === 403 || r.status === 429 || r.status >= 500) missedPages++;
     }
   });
+  // The linked page may give no time limit while Shopify's own copy does.
+  if (result.platform === "shopify") await pool(["refund", "shipping"], 2, async (kind) => {
+    const have = pages.filter((p) => p.kind === kind && p.status === 200);
+    if (!have.length || have.some((p) => p.native) || have.some((p) => R.hasWindow(p.text))) return;
+    const r = await get(origin + SHOPIFY_PATHS[kind][0], { timeoutMs: 5000 });
+    if (r?.status === 200 && /shopify-policy__container/.test(r.text)) pages.push({ kind, url: r.url, status: 200, text: X.mainText(r.text), html: r.text, linked: true, native: true });
+  });
   // A help or FAQ page can hold terms that have no page of their own.
-  if (["refund", "shipping"].some((k) => !pages.some((p) => p.kind === k && p.status === 200 && p.linked))) {
+  if (["refund", "shipping"].some((k) => !pages.some((p) => p.kind === k && p.status === 200 && p.linked && R.hasWindow(p.text)))) {
     const help = homeLinks.filter((l) => site(new URL(l.href).host) === site(new URL(origin).host) && (/\/(?:faqs?|help|support|customer-(?:service|care)|frequently-asked)/i.test(new URL(l.href).pathname) || /^(?:faqs?|help(?: cent(?:er|re))?|support|customer (?:service|care)|frequently asked questions.*)$/i.test(l.text)));
     for (const u of [...new Set(help.map((l) => l.href.split("#")[0]))].slice(0, 2)) {
       const r = await get(u, { timeoutMs: 5000 });
@@ -187,10 +198,10 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
   const groups: [string, Finding[]][] = [
     ["Secure connection", R.httpsFinding(homeUrl)],
     ["Policies are published and linked", R.policyFindings(pages, homeUrl, reliable, offsite)],
-    ...(english && page("refund") ? [["Return policy gives clear terms", R.returnContentFindings(page("refund"), english)] as [string, Finding[]], ["Return promises match the policy", R.returnPromiseFindings(pages)] as [string, Finding[]]] : []),
-    ...(english && page("shipping") ? [["Shipping policy gives delivery times", R.shippingContentFindings(page("shipping"), english)] as [string, Finding[]]] : []),
+    ...(english && page("refund") ? [["Return policy gives clear terms", R.returnContentFindings(page("refund"), english, pages.filter((p) => ["refund", "help"].includes(p.kind)), Boolean(offsite.refund))] as [string, Finding[]], ["Return promises match the policy", R.returnPromiseFindings(pages)] as [string, Finding[]]] : []),
+    ...(english && page("shipping") ? [["Shipping policy gives delivery times", R.shippingContentFindings(page("shipping"), english, pages.filter((p) => ["shipping", "help"].includes(p.kind)))] as [string, Finding[]]] : []),
     ["Contact details", R.contactFindings(merged, homeUrl, page("contact"), reliable)],
-    ["One business identity", R.emailConflictFindings(contactPages.filter((c) => c.url !== homeUrl), new URL(origin).host)],
+    ["One business identity", R.emailConflictFindings(pages.filter((p) => p.status === 200 && p.kind !== "home" && p.kind !== "product").map((p) => ({ url: p.url, emails: X.emailsIn(p.text) })), new URL(origin).host)],
     ["No unfinished text", R.placeholderFindings(pages)],
     ["Social links", R.defaultSocialFindings([...new Map(social.map((s) => [s.href, s])).values()])],
     ...(products.length ? [["Product images", R.imageFindings(products)], ["Product titles", R.titleFindings(products)], ["Prices", R.priceFindings(products)]] as [string, Finding[]][] : []),

@@ -42,7 +42,9 @@ export function policyFindings(pages: Page[], home: string, reliable: boolean, o
       out.push({ ...base, id: `${kind}-policy-in-help`, severity: "confirm", title: `Your ${p.name} appears only inside a help page`, fix: `Give it a page of its own and link it in your footer.`, evidence: [h] });
     } else if (!live && !found.length) {
       out.push({ ...base, id: `${kind}-policy-missing`, severity: reliable ? p.severity : "confirm", title: `We could not find your ${p.name}`, fix: p.fix, evidence: [{ url: home, detail: "No link on the home page and nothing at the usual addresses." }] });
-    } else if (live && !live.linked) {
+    } else if (live && broken) {
+      out.push({ ...base, id: `${kind}-policy-one-broken-link`, severity: "improve", title: `One of the links to your ${p.name} is broken`, why: "Google asks that links on your store work. The policy itself was found elsewhere.", fix: "Correct the address of the link below.", evidence: [{ url: broken.url, detail: `This home page link answers with error ${broken.status}.` }], basis: "google_rule", source: G.editorial });
+    } else if (live && !live.linked && !offsite[kind]) {
       out.push({ ...base, id: `${kind}-policy-unlinked`, severity: kind === "refund" && reliable && !offsite[kind] && !pages.some((x) => x.kind === "help") ? "problem" : "confirm", title: `Your ${p.name} is not linked from the home page`, fix: `Add a link to it in your footer so shoppers can find it from every page.`, evidence: [{ url: live.url, detail: "The page exists, but no home page link leads to it." }] });
     }
   }
@@ -58,19 +60,30 @@ function helpMention(pages: Page[], kind: PolicyKind): Evidence | null {
 
 const NUM = "(?:\\d{1,3}|seven|ten|fourteen|fifteen|twenty|thirty|forty-five|sixty|ninety)";
 const WINDOW = new RegExp(`\\b${NUM}(?:\\s*\\(\\d{1,3}\\))?[\\s-]*(?:calendar |business |working )?(?:days?|weeks?|months?|hours?)\\b`, "i");
+export const hasWindow = (t: string) => WINDOW.test(t) || NO_RETURNS.test(t);
 const NO_RETURNS = /\b(?:all sales (?:are |is )?final|no returns|(?:do not|don['’]t|does not|cannot|can['’]t|unable to) (?:currently )?(?:offer|accept|provide|allow)[^.]{0,30}(?:returns?|refunds?)|returns? (?:are )?not accepted|non[- ]?refundable)\b/i;
 
-export function returnContentFindings(page: Page | undefined, english: boolean): Finding[] {
+/** Judges every page that carries the return terms together: a store may explain them on its own page, in the Shopify policy and in an FAQ. */
+export function returnContentFindings(page: Page | undefined, english: boolean, others: Page[] = [], offsite = false): Finding[] {
   if (!page || page.status !== 200 || !english) return [];
+  if (others.some((p) => { const at = p.text.search(/\b(?:returns?|refunds?)\b/i); return p.status === 200 && (p.kind === "refund" || at >= 0) && p.text.length >= 150 && returnTermsNear(p.text); })) return [];
   const t = page.text;
-  if (t.length < 150 && !page.native) return [{ id: "refund-policy-unreadable", severity: "confirm", title: "We could read very little of your return policy", why: "The page may load its text with JavaScript or keep it in images, which makes it harder for Google to read too.", fix: "Open the page below and check that the full policy is there as normal text.", evidence: [{ url: page.url, detail: `We could read only ${t.length} characters.` }], basis: "google_rule", source: G.returns }];
+  if (t.length < 150 && (!page.native || offsite)) return [{ id: "refund-policy-unreadable", severity: "confirm", title: "We could read very little of your return policy", why: "The full terms may sit on another website, or load in a way that is hard for Google to read too.", fix: "Check that the page below states the full policy as normal text.", evidence: [{ url: page.url, detail: `We could read only ${t.length} characters.` }], basis: "google_rule", source: G.returns }];
   if (t.length < 150) return [{ id: "refund-policy-thin", severity: "problem", title: "Your return and refund policy is almost empty", why: POLICY.refund.why, fix: "State the time limit, the condition items must be in, how to start a return, who pays return postage and when refunds arrive.", evidence: [{ url: page.url, detail: `The page has only ${t.length} characters of text: “${t.slice(0, 100)}”` }], basis: "google_rule", source: G.returns }];
   if (!WINDOW.test(t) && !NO_RETURNS.test(t)) return [{ id: "refund-policy-no-window", severity: "problem", title: "Your return policy does not give a time limit", why: "Google asks for the return window as part of a clear policy.", fix: "Add the exact number of days, and say when the count starts. Delivery date is the safest starting point.", evidence: [{ url: page.url, detail: "No number of days, weeks or months appears on the page." }], basis: "google_rule", source: G.returns }];
   return [];
 }
 
-export function shippingContentFindings(page: Page | undefined, english: boolean): Finding[] {
+/** True when a time limit, or a plain refusal, appears close to words about returns. */
+function returnTermsNear(t: string): boolean {
+  if (NO_RETURNS.test(t)) return true;
+  for (const m of t.matchAll(/\b(?:returns?|returned|refunds?|exchanges?)\b/gi)) if (WINDOW.test(t.slice(Math.max(0, m.index - 160), m.index + 200))) return true;
+  return false;
+}
+
+export function shippingContentFindings(page: Page | undefined, english: boolean, others: Page[] = []): Finding[] {
   if (!page || page.status !== 200 || !english || page.text.length < 60) return [];
+  if (others.some((p) => p.status === 200 && (p.kind === "shipping" || /\b(?:shipping|delivery)\b/i.test(p.text)) && [...p.text.matchAll(/\b(?:ship(?:s|ped|ping)?|deliver(?:y|ed|s)?|arrives?)\b/gi)].slice(0, 400).some((m) => WINDOW.test(p.text.slice(Math.max(0, m.index - 120), m.index + 160))))) return [];
   if (WINDOW.test(page.text) || /\b(?:same|next)[- ]day\b|\b\d+\s*(?:-|–|to)\s*\d+\s*(?:business |working )?days\b/i.test(page.text)) return [];
   return [{ id: "shipping-policy-no-time", severity: "improve", title: "Your shipping policy does not say how long delivery takes", why: "Google asks for specific delivery timeframes.", fix: "Add processing time and delivery time for each region you ship to.", evidence: [{ url: page.url, detail: "No delivery time appears on the page." }], basis: "google_rule", source: G.contact }];
 }
@@ -108,10 +121,10 @@ export function contactFindings(c: Contact, home: string, contactPage: Page | un
 }
 
 const FREE_MAIL = /^(?:gmail|googlemail|yahoo|outlook|hotmail|live|icloud|me|aol|proton|protonmail|gmx|mail|msn)\./;
-export function emailConflictFindings(pages: { url: string; contact: Contact }[], storeHost: string): Finding[] {
+export function emailConflictFindings(pages: { url: string; emails: string[] }[], storeHost: string): Finding[] {
   const root = (h: string) => { const l = h.replace(/^www\./, "").split("."); return l.slice(/^(?:co|com|org|net|ac|gov|ltd)$/.test(l.at(-2) ?? "") && l.at(-1)!.length === 2 ? -3 : -2).join("."); };
   const seen = new Map<string, Evidence>();
-  for (const p of pages) for (const e of p.contact.emails) {
+  for (const p of pages) for (const e of p.emails) {
     const d = e.split("@")[1];
     if (!d || FREE_MAIL.test(d) || /(?:shopify|klaviyo|paypal|google|facebook|apple|meta|oag|gov|privacy|legal)/i.test(e)) continue;
     if (!seen.has(root(d))) seen.set(root(d), { url: p.url, detail: `Shows ${e}` });
@@ -153,7 +166,7 @@ export function defaultSocialFindings(social: { url: string; href: string }[]): 
 
 // ---------- Products ----------
 // Listings that stores keep public for other reasons, such as bundle builders and trade orders. They are rarely sent to Google.
-const NOT_RETAIL = /gift ?card|sample|swatch|insurance|protection|warranty|deposit|donation|free gift|bundle|build (?:a|your)|custom|mix(?:ed)? (?:&|and) match|wholesale|\bfaire\b|\bcase of\b|subscription/i;
+const NOT_RETAIL = /gift ?card|sample|swatch|insurance|protection|warranty|deposit|donation|free gift|mailer|bundle|build (?:a|your)|custom|mix(?:ed)? (?:&|and) match|wholesale|\bfaire\b|\bcase of\b|subscription/i;
 export const IMAGE_MIN = 500;
 export const IMAGE_DEADLINE = "2027-01-31";
 const list = (ps: { url: string; detail: string }[]) => ps.slice(0, 8);
@@ -161,7 +174,7 @@ const list = (ps: { url: string; detail: string }[]) => ps.slice(0, 8);
 export function imageFindings(products: Product[]): Finding[] {
   let checked = 0;
   const main: Evidence[] = [], extra: Evidence[] = [];
-  for (const p of products) p.images.forEach((i, n) => {
+  for (const p of products) if (!NOT_RETAIL.test(p.title)) p.images.forEach((i, n) => {
     if (!i.width || !i.height) return;
     checked++;
     if (i.width < IMAGE_MIN || i.height < IMAGE_MIN) (n === 0 ? main : extra).push({ url: p.url, detail: `“${p.title}”: ${n === 0 ? "main image" : `image ${n + 1}`} is ${i.width} x ${i.height} pixels` });
@@ -191,7 +204,7 @@ export function titleFindings(products: Product[]): Finding[] {
 export function priceFindings(products: Product[]): Finding[] {
   const out: Finding[] = [];
   const zero = products.filter((p) => p.price === 0 && !NOT_RETAIL.test(p.title));
-  if (zero.length) out.push({ id: "price-zero", severity: "problem", title: `${zero.length === 1 ? "1 product is" : `${zero.length} products are`} priced at zero`, why: "Google does not accept a price of zero for normal products.", fix: "Set the real price, or keep the product out of Google.", evidence: list(zero.map((p) => ({ url: p.url, detail: `“${p.title}”` }))), affected: zero.length, outOf: products.length, basis: "google_rule", source: G.spec });
+  if (zero.length) out.push({ id: "price-zero", severity: "confirm", title: `${zero.length === 1 ? "1 product is" : `${zero.length} products are`} priced at zero`, why: "Google does not accept a price of zero for normal products.", fix: "Set the real price. If these are free extras that you never send to Google, you can ignore this.", evidence: list(zero.map((p) => ({ url: p.url, detail: `“${p.title}”` }))), affected: zero.length, outOf: products.length, basis: "google_rule", source: G.spec });
   const odd = products.filter((p) => p.price !== null && p.compareAt !== null && p.compareAt > 0 && p.price > 0 && p.compareAt < p.price);
   if (odd.length) out.push({ id: "compare-at-wrong", severity: "improve", title: `${odd.length === 1 ? "1 product has" : `${odd.length} products have`} a “was” price lower than the current price`, why: "The sale information contradicts itself, so shoppers and Google cannot tell the real price.", fix: "Raise the “was” price to the true earlier price, or clear it.", evidence: list(odd.map((p) => ({ url: p.url, detail: `“${p.title}”: was ${p.compareAt}, now ${p.price}` }))), affected: odd.length, outOf: products.length, basis: "good_practice" });
   const priced = products.filter((p) => p.price);
@@ -206,7 +219,7 @@ export function offerFindings(items: PageOffer[]): Finding[] {
   const same = (a: number, b: number) => Math.abs(a - b) < 0.011;
   const price = items.filter((i) => i.comparable && i.offers.length && i.product.prices.length && !i.offers.some((o) => i.product.prices.some((p) => same(p, o.price))));
   if (price.length) out.push({ id: "price-mismatch", severity: "problem", title: "The price in your page data differs from your store price", why: "Google compares the price in your page data, on the page and at checkout. A difference can get the product disapproved.", fix: "Update the theme or app that writes the product data, then test the page with Google's Rich Results Test.", evidence: list(price.map((i) => ({ url: i.url, detail: `“${i.product.title}”: page data says ${i.offers[0].price}, the store says ${[...new Set(i.product.prices)].slice(0, 3).join(" or ")}` }))), affected: price.length, outOf: items.length, basis: "google_rule", source: G.spec });
-  const stock = items.filter((i) => i.offers.length && i.product.available !== null && i.offers.every((o) => o.availability) && (i.product.available ? i.offers.every((o) => /OutOfStock|SoldOut/i.test(o.availability!)) : i.offers.some((o) => /InStock/i.test(o.availability!))));
+  const stock = items.filter((i) => i.offers.length && i.product.available !== null && i.offers.every((o) => o.availability) && (i.product.available ? i.offers.every((o) => /OutOfStock|SoldOut/i.test(o.availability!)) : i.offers.every((o) => /InStock/i.test(o.availability!))));
   if (stock.length) out.push({ id: "stock-mismatch", severity: "problem", title: "The stock status in your page data is wrong", why: "Google requires the same availability in your page data, on the page and at checkout.", fix: "Update the theme or app that writes the product data.", evidence: list(stock.map((i) => ({ url: i.url, detail: `“${i.product.title}” is ${i.product.available ? "in stock" : "sold out"}, but the page data says ${i.product.available ? "out of stock" : "in stock"}` }))), affected: stock.length, outOf: items.length, basis: "google_rule", source: G.spec });
   const none = items.filter((i) => !i.offers.length);
   if (items.length >= 2 && none.length === items.length) out.push({ id: "no-product-data", severity: "improve", title: "Product pages do not include price data that Google can read", why: "Without it, Google cannot confirm that your listing matches your page.", fix: "Turn on product structured data in your theme or an SEO app.", evidence: list(none.map((i) => ({ url: i.url, detail: "No product price found in the page's structured data." }))), affected: none.length, outOf: items.length, basis: "good_practice" });

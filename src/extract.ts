@@ -108,6 +108,8 @@ function cloudflareEmails(html: string): string[] {
 const EMAIL = /[a-z0-9._%+-]{1,64}@(?:[a-z0-9-]{1,63}\.){1,4}[a-z]{2,24}/gi;
 const NOT_CONTACT = /@(?:\dx|sentry|.*\.(?:png|jpe?g|webp|gif|svg)$|example\.|domain\.|email\.com$|yourdomain|yourstore)/i;
 
+export const emailsIn = (text: string): string[] => [...new Set((text.match(EMAIL) ?? []).map((e) => e.toLowerCase()))].filter((e) => !NOT_CONTACT.test(e));
+
 export interface Contact { emails: string[]; phones: string[]; hasForm: boolean; hasAddress: boolean; social: string[] }
 export function contact(html: string, base: string): Contact {
   const d = digest(html, base);
