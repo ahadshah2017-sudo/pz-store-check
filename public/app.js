@@ -11,6 +11,7 @@ f.addEventListener("submit", async (e) => {
     o.append(el("h2", `${d.store}: ${d.counts.problem} problems, ${d.counts.improve} to improve, ${d.counts.confirm} to confirm`));
     for (const x of d.findings) { const s = el("div", "", "f"); s.append(el("p", `${NAMES[x.severity]}: ${x.title}`, "s"), el("p", x.why), el("p", "Fix: " + x.fix)); const u = el("ul"); x.evidence.forEach((v) => u.append(el("li", `${v.detail} (${v.url})`))); s.append(u); o.append(s); }
     if (d.hidden.length) o.append(el("p", `${d.hidden.length} more findings.`));
+    o.append(el("p", `Read ${d.coverage.pages} pages, ${d.coverage.products} products and ${d.coverage.images} images in ${d.seconds} seconds. Platform: ${d.platform}. Passed: ${d.passed.join(", ") || "none"}.`));
     d.notChecked.forEach((n) => o.append(el("small", "Not checked: " + n + " ")));
   } catch { o.replaceChildren(el("p", "The check did not finish. Try again.")); } finally { b.disabled = false; }
 });
