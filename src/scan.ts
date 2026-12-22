@@ -120,6 +120,8 @@ export async function scanStore(input: string, options: ScanOptions = {}): Promi
   }
   if (!products.length) result.notChecked.push(result.platform === "other" ? "Your products. This version reads Shopify and WooCommerce catalogues." : "Your products, because the store's public catalogue did not open.");
 
+  if (products.length >= (result.platform === "woocommerce" ? 60 : 100)) result.notChecked.push(`Products after the first ${products.length}.`);
+
   // Shopify gives image sizes. For other stores, read just enough of a sample of files to learn theirs.
   const unsized = products.flatMap((p) => p.images.slice(0, 1)).filter((i) => !i.width && /^https?:/.test(i.url)).slice(0, 24);
   await pool(unsized, 6, async (img) => {

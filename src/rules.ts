@@ -117,6 +117,10 @@ const PLACEHOLDERS: [RegExp, string][] = [
   [/\btalk about your brand\b/i, "default theme text"],
   [/share information about your brand with your customers/i, "default theme text"],
   [/\bexample product (?:title|name)\b/i, "a sample product"],
+  // Taken from the default text in Shopify's own Dawn theme.
+  [/share contact information, store details, and brand content with your customers/i, "default theme text"],
+  [/tell your brand['’]s story through images/i, "default theme text"],
+  [/\bslideshow about our brand\b/i, "default theme text"],
 ];
 export function placeholderFindings(pages: Page[]): Finding[] {
   const ev: Evidence[] = [];

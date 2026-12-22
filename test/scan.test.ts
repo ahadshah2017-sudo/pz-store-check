@@ -66,3 +66,14 @@ test("contact details are recognised in common forms", () => {
   for (const a of ["1420 Alder Street", "PO Box 881", "Austin, TX 78701", "London EC1V 2NX", "Toronto ON M5V 2T6", "Hauptstraße 12"]) assert.ok(looksLikeAddress(a), a);
   for (const a of ["Save 20 off today", "Open 24 hours", "Size 10 shoes"]) assert.ok(!looksLikeAddress(a), a);
 });
+
+test("default text from Shopify's Dawn theme is recognised", async () => {
+  for (const t of ["Tell your brand's story through images", "Slideshow about our brand", "Talk about your brand", "Share contact information, store details, and brand content with your customers.", "Share information about your brand with your customers. Describe a product, make announcements, or welcome customers to your store."]) {
+    const s = goodStore(); s["/"].body = (s["/"].body as string).replace("<h1>Oakfield Bags</h1>", `<h2>${t}</h2>`);
+    assert.deepEqual(ids(await run(s)), ["placeholder-text"], t);
+  }
+});
+test("a long catalogue says where the check stopped", async () => {
+  const s = goodStore(); s["/products.json"].body = JSON.stringify({ products: Array.from({ length: 100 }, () => product("tote")) });
+  assert.ok((await run(s)).notChecked.includes("Products after the first 100."));
+});
