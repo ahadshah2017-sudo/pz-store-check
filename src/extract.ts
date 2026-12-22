@@ -12,13 +12,13 @@ const INLINE = new Set(["span", "b", "strong", "i", "em", "u", "s", "small", "su
 type Match = (tag: string, attrs: Record<string, string>) => boolean;
 
 /** Visible text in one pass over the page. No tree is built, so deep nesting or huge menus cannot slow it down. */
-export function visibleText(html: string, scope?: Match): string {
+export function visibleText(html: string, scope?: Match, skipTags?: Set<string>): string {
   const parts: string[] = [];
   let size = 0, depth = 0, skipAt = 0, scopeAt = scope ? 0 : -1, done = false;
   const parser = new Parser({
     onopentag(tag, attrs) {
       depth++;
-      if (!skipAt && SKIP.has(tag)) skipAt = depth;
+      if (!skipAt && (SKIP.has(tag) || skipTags?.has(tag))) skipAt = depth;
       if (scopeAt === 0 && !done && scope!(tag, attrs)) scopeAt = depth;
       if (!INLINE.has(tag)) parts.push(" ");
     },
@@ -38,11 +38,14 @@ export function visibleText(html: string, scope?: Match): string {
 }
 
 const hasClass = (a: Record<string, string>, c: string) => (a.class ?? "").split(/\s+/).includes(c);
-const MAIN: Match[] = [(_, a) => hasClass(a, "shopify-policy__container"), (t) => t === "main", (_, a) => a.id === "MainContent", (t) => t === "article", (_, a) => hasClass(a, "entry-content")];
-/** The text of the page itself, without its menu and footer. */
+const REGIONS: Match[] = [(t) => t === "main", (_, a) => a.id === "MainContent", (t) => t === "article", (_, a) => hasClass(a, "entry-content")];
+const CHROME = new Set(["header", "nav", "footer", "dialog", "cart-drawer"]);
+/** The text of the page itself, without its menu and footer. Takes the fullest region, because a pop-up cart or a stray banner can come first. */
 export function mainText(html: string): string {
-  for (const m of MAIN) { const t = visibleText(html, m); if (t.length > 20) return t; }
-  return visibleText(html);
+  const native = visibleText(html, (_, a) => hasClass(a, "shopify-policy__container"));
+  if (native.length > 20) return native;
+  const best = REGIONS.map((m) => visibleText(html, m, CHROME)).reduce((a, b) => (b.length > a.length ? b : a), "");
+  return best.length >= 400 ? best : [best, visibleText(html, undefined, CHROME)].reduce((a, b) => (b.length > a.length ? b : a));
 }
 
 export interface Link { href: string; text: string }
@@ -104,6 +107,8 @@ function cloudflareEmails(html: string): string[] {
 // Every repeat in these patterns has an upper limit. Without one, a hostile page can make a match take minutes.
 const EMAIL = /[a-z0-9._%+-]{1,64}@(?:[a-z0-9-]{1,63}\.){1,4}[a-z]{2,24}/gi;
 const NOT_CONTACT = /@(?:\dx|sentry|.*\.(?:png|jpe?g|webp|gif|svg)$|example\.|domain\.|email\.com$|yourdomain|yourstore)/i;
+
+export const emailsIn = (text: string): string[] => [...new Set((text.match(EMAIL) ?? []).map((e) => e.toLowerCase()))].filter((e) => !NOT_CONTACT.test(e));
 
 export interface Contact { emails: string[]; phones: string[]; hasForm: boolean; hasAddress: boolean; social: string[] }
 export function contact(html: string, base: string): Contact {

@@ -9,15 +9,19 @@
   "scripts": {
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "scan": "node src/cli.ts"
+    "scan": "node src/cli.ts",
+    "build": "node scripts/build.ts"
   },
   "dependencies": {
+    "@netlify/blobs": "^11.1.15",
     "@netlify/functions": "^7.1.1",
     "htmlparser2": "^10.1.0",
     "image-size": "^2.4.0",
     "posthog-node": "^6.13.3"
   },
   "devDependencies": {
+    "@fontsource/barlow": "^5.3.1",
+    "@fontsource/barlow-condensed": "^5.3.1",
     "@types/node": "^26.6.12",
     "typescript": "^7.1.2"
   }

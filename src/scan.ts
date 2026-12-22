@@ -4,7 +4,9 @@ import * as X from "./extract.ts";
 import * as R from "./rules.ts";
 import type { Finding, Page, Product, ScanResult } from "./types.ts";
 
-export interface ScanOptions { budgetMs?: number; allowTestHost?: string }
+/** deep: the paid report, which reads the whole catalogue up to PRODUCT_LIMIT and more product pages. */
+export const PRODUCT_LIMIT = 1000;
+export interface ScanOptions { deep?: boolean; budgetMs?: number; allowTestHost?: string }
 
 const KINDS: [string, RegExp, RegExp][] = [
   // kind, words in the address, words in the link text
@@ -90,8 +92,16 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
   const site = (h: string) => h.replace(/^www\./, "");
   const pages: Page[] = [{ kind: "home", url: homeUrl, status: 200, text: homeText, html, linked: true }];
   let missedPages = 0;
+  // Returns portals and help desks often live on another address.
+  const offsite: Record<string, string> = {};
+  const rootOf = site(new URL(origin).host).split(".").slice(-2).join(".");
+  for (const l of homeLinks) {
+    const u = new URL(l.href);
+    if (!/^https?:$/.test(u.protocol) || l.text.length > 60 || (site(u.host) === site(new URL(origin).host))) continue;
+    for (const [kind, , inText] of KINDS) if (kind !== "contact" && inText.test(l.text) && (u.host.endsWith(rootOf) || /return|loop|narvar|gorgias|zendesk|help|support|aftership|happyreturns|reshop|corso/i.test(u.host))) offsite[kind] ??= l.href;
+  }
   await pool(KINDS, 5, async ([kind, inPath, inText]) => {
-    const local = homeLinks.filter((l) => { const u = new URL(l.href); return site(u.host).endsWith(site(new URL(origin).host).split(".").slice(-2).join(".")) && !/\/(?:products?|collections?|blogs?|cart|account)\//i.test(u.pathname); });
+    const local = homeLinks.filter((l) => { const u = new URL(l.href); return site(u.host) === site(new URL(origin).host) && !/\/(?:products?|collections?|cart|account)\//i.test(u.pathname) && (!/\/blogs?\//i.test(u.pathname) || (inText.test(l.text) && l.text.length < 30)); });
     const score = (l: X.Link) => (inPath.test(new URL(l.href).pathname) ? 2 : 0) + (inText.test(l.text) && l.text.length < 60 ? 2 : 0) + (/polic(?:y|ies)/i.test(l.href + l.text) ? 1 : 0);
     const linked = local.map((l) => ({ l, s: score(l) })).filter((x) => x.s >= 2).sort((a, b) => b.s - a.s);
     const tried = new Set<string>();
@@ -101,8 +111,9 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
       tried.add(u);
       const r = await get(u);
       if (!r || r.status === 403 || r.status === 429 || r.status >= 500 || looksBlocked(r)) { missedPages++; continue; }
-      pages.push({ kind, url: r.url, status: r.status, text: r.status === 200 ? X.mainText(r.text) : "", html: r.text, linked: true });
-      if (r.status === 200) return;
+      const text = r.status === 200 ? X.mainText(r.text) : "";
+      pages.push({ kind, url: r.url, status: r.status, text, html: r.text, linked: true, native: /shopify-policy__container/.test(r.text) });
+      if (r.status === 200 && (text.length >= 150 || kind === "contact")) return;
     }
     // Not linked. Look at the usual address so "missing" and "hard to find" are told apart.
     const guesses = result.platform === "shopify" ? SHOPIFY_PATHS[kind] : COMMON_PATHS[kind];
@@ -111,37 +122,72 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
       const r = await get(origin + p, { timeoutMs: 5000 });
       if (!r) { missedPages++; continue; }
       if (r.status === 200 && new URL(r.url).pathname.replace(/\/$/, "").endsWith(p.replace(/\/$/, "").split("/").pop()!)) {
-        pages.push({ kind, url: r.url, status: 200, text: X.mainText(r.text), html: r.text, linked: false });
+        const native = /shopify-policy__container/.test(r.text);
+        // Shopify answers this address even when the policy was never written.
+        if (p.startsWith("/policies/") && !native) continue;
+        const text = X.mainText(r.text);
+        if (text.length < 30) continue;
+        const thin = pages.find((x) => x.kind === kind && x.status === 200);
+        // The linked page was nearly empty. Judge the fuller copy, and keep the credit for having a link.
+        if (thin && text.length > thin.text.length) Object.assign(thin, { url: r.url, text, html: r.text, native: true });
+        else if (!thin) pages.push({ kind, url: r.url, status: 200, text, html: r.text, linked: false, native: true });
         return;
       }
       if (r.status === 403 || r.status === 429 || r.status >= 500) missedPages++;
     }
   });
+  // The linked page may give no time limit while Shopify's own copy does.
+  if (result.platform === "shopify") await pool(["refund", "shipping"], 2, async (kind) => {
+    const have = pages.filter((p) => p.kind === kind && p.status === 200);
+    if (!have.length || have.some((p) => p.native) || have.some((p) => R.hasWindow(p.text))) return;
+    const r = await get(origin + SHOPIFY_PATHS[kind][0], { timeoutMs: 5000 });
+    if (r?.status === 200 && /shopify-policy__container/.test(r.text)) pages.push({ kind, url: r.url, status: 200, text: X.mainText(r.text), html: r.text, linked: true, native: true });
+  });
+  // A help or FAQ page can hold terms that have no page of their own.
+  if (["refund", "shipping"].some((k) => !pages.some((p) => p.kind === k && p.status === 200 && p.linked && R.hasWindow(p.text)))) {
+    const help = homeLinks.filter((l) => site(new URL(l.href).host) === site(new URL(origin).host) && (/\/(?:faqs?|help|support|customer-(?:service|care)|frequently-asked)/i.test(new URL(l.href).pathname) || /^(?:faqs?|help(?: cent(?:er|re))?|support|customer (?:service|care)|frequently asked questions.*)$/i.test(l.text)));
+    for (const u of [...new Set(help.map((l) => l.href.split("#")[0]))].slice(0, 2)) {
+      const r = await get(u, { timeoutMs: 5000 });
+      if (r?.status === 200) pages.push({ kind: "help", url: r.url, status: 200, text: X.mainText(r.text), html: r.text, linked: true });
+    }
+  }
   if (missedPages > 0) { reliable = false; result.notChecked.push("Some policy or contact pages did not load, so a page we call missing may exist."); }
 
   // ---- Products ----
-  let products: Product[] = [];
-  if (result.platform === "shopify") {
-    const r = await get(`${origin}/products.json?limit=100`, { accept: "application/json", maxBytes: 6_000_000, timeoutMs: 10_000 });
-    if (r?.status === 200 && !r.truncated) try { products = X.shopifyProducts(JSON.parse(r.text), origin); } catch { /* not JSON */ }
-  } else if (result.platform === "woocommerce") {
-    const r = await get(`${origin}/wp-json/wc/store/v1/products?per_page=60`, { accept: "application/json", maxBytes: 6_000_000, timeoutMs: 10_000 });
-    if (r?.status === 200 && !r.truncated) try { products = X.wooProducts(JSON.parse(r.text)); } catch { /* not JSON */ }
+  const products: Product[] = [];
+  const deep = Boolean(options.deep), per = 100, seen = new Set<string>();
+  let morePossible = false;
+  if (result.platform !== "other") for (let page = 1; page <= (deep ? PRODUCT_LIMIT / per : 1); page++) {
+    const url = result.platform === "shopify" ? `${origin}/products.json?limit=${per}&page=${page}` : `${origin}/wp-json/wc/store/v1/products?per_page=${per}&page=${page}`;
+    const r = await get(url, { accept: "application/json", maxBytes: 6_000_000, timeoutMs: 10_000 });
+    let batch: Product[] = [], full = false;
+    if (r?.status === 200 && !r.truncated) try {
+      const data = JSON.parse(r.text);
+      batch = result.platform === "shopify" ? X.shopifyProducts(data, origin) : X.wooProducts(data);
+      full = (Array.isArray(data) ? data : data?.products ?? []).length >= per;
+    } catch { /* not JSON */ }
+    else if (page > 1 && r?.status !== 400) morePossible = true; // a later page failed, so say the list may be incomplete
+    // A store that ignores the page number would send the same products again.
+    const fresh = batch.filter((p) => !seen.has(p.url)); fresh.forEach((p) => seen.add(p.url)); products.push(...fresh);
+    if (!full || !fresh.length) break;
+    if (page === (deep ? PRODUCT_LIMIT / per : 1)) morePossible = true;
   }
+  result.deep = deep; result.moreProducts = morePossible;
   if (!products.length) result.notChecked.push(result.platform === "other" ? "Your products. This version reads Shopify and WooCommerce catalogues." : "Your products, because the store's public catalogue did not open.");
 
-  if (products.length >= (result.platform === "woocommerce" ? 60 : 100)) result.notChecked.push(`Products after the first ${products.length}.`);
+  if (morePossible) result.notChecked.push(`Products after the first ${products.length.toLocaleString("en-US")}.`);
 
   // Shopify gives image sizes. For other stores, read just enough of a sample of files to learn theirs.
-  const unsized = products.flatMap((p) => p.images.slice(0, 1)).filter((i) => !i.width && /^https?:/.test(i.url)).slice(0, 24);
-  await pool(unsized, 6, async (img) => {
+  const noSize = products.flatMap((p) => p.images.slice(0, 1)).filter((i) => !i.width && /^https?:/.test(i.url)), unsized = noSize.slice(0, deep ? 200 : 24);
+  if (noSize.length > unsized.length) result.notChecked.push(`The photo size of ${noSize.length - unsized.length} products.`);
+  await pool(unsized, deep ? 10 : 6, async (img) => {
     const r = await get(img.url, { accept: "image/*", range: "bytes=0-65535", maxBytes: 65_536, timeoutMs: 5000 });
     if (r && (r.status === 200 || r.status === 206)) try { const d = imageSize(r.body); img.width = d.width; img.height = d.height; } catch { /* unknown format */ }
   });
 
   // ---- A few product pages ----
   const candidates = products.filter((p) => p.url && p.price);
-  const sample = [...new Set([candidates[0], candidates[Math.floor(candidates.length / 2)], candidates.at(-1), candidates.find((p) => p.compareAt), candidates.find((p) => p.available === false)])].filter((p): p is Product => Boolean(p)).slice(0, 5);
+  const sample = [...new Set([candidates[0], candidates[Math.floor(candidates.length / 2)], candidates.at(-1), candidates.find((p) => p.compareAt), candidates.find((p) => p.available === false), ...(deep ? candidates.filter((_, i) => i % Math.max(1, Math.floor(candidates.length / 10)) === 0) : [])])].filter((p): p is Product => Boolean(p)).slice(0, deep ? 15 : 5);
   const offers: R.PageOffer[] = [];
   await pool(sample, 3, async (product) => {
     const r = await get(product.url);
@@ -165,11 +211,11 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
   const social = contactPages.flatMap((c) => c.contact.social.map((href) => ({ url: c.url, href })));
   const groups: [string, Finding[]][] = [
     ["Secure connection", R.httpsFinding(homeUrl)],
-    ["Policies are published and linked", R.policyFindings(pages, homeUrl, reliable)],
-    ...(english && page("refund") ? [["Return policy gives clear terms", R.returnContentFindings(page("refund"), english)] as [string, Finding[]], ["Return promises match the policy", R.returnPromiseFindings(pages)] as [string, Finding[]]] : []),
-    ...(english && page("shipping") ? [["Shipping policy gives delivery times", R.shippingContentFindings(page("shipping"), english)] as [string, Finding[]]] : []),
+    ["Policies are published and linked", R.policyFindings(pages, homeUrl, reliable, offsite)],
+    ...(english && page("refund") ? [["Return policy gives clear terms", R.returnContentFindings(page("refund"), english, pages.filter((p) => ["refund", "help"].includes(p.kind)), Boolean(offsite.refund))] as [string, Finding[]], ["Return promises match the policy", R.returnPromiseFindings(pages)] as [string, Finding[]]] : []),
+    ...(english && page("shipping") ? [["Shipping policy gives delivery times", R.shippingContentFindings(page("shipping"), english, pages.filter((p) => ["shipping", "help"].includes(p.kind)))] as [string, Finding[]]] : []),
     ["Contact details", R.contactFindings(merged, homeUrl, page("contact"), reliable)],
-    ["One business identity", R.emailConflictFindings(contactPages, new URL(origin).host)],
+    ["One business identity", R.emailConflictFindings(pages.filter((p) => p.status === 200 && p.kind !== "home" && p.kind !== "product").map((p) => ({ url: p.url, emails: X.emailsIn(p.text) })), new URL(origin).host)],
     ["No unfinished text", R.placeholderFindings(pages)],
     ["Social links", R.defaultSocialFindings([...new Map(social.map((s) => [s.href, s])).values()])],
     ...(products.length ? [["Product images", R.imageFindings(products)], ["Product titles", R.titleFindings(products)], ["Prices", R.priceFindings(products)]] as [string, Finding[]][] : []),
@@ -180,13 +226,22 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
   result.passed = groups.filter((g) => !g[1].length).map((g) => g[0]);
   for (const f of result.findings) result.counts[f.severity]++;
   if (!reliable && !missedPages) result.notChecked.push("This store draws its pages with JavaScript, so some text may be hidden from our check.");
+  if (process.env.SCAN_DEBUG) (result as any).debug = {
+    links: homeLinks.filter((l) => /return|refund|ship|deliver|terms|privacy|polic|faq|help|support|contact/i.test(l.text + l.href)).map((l) => `${l.text.slice(0, 40)} -> ${l.href.slice(0, 110)}`).filter((x, i, a) => a.indexOf(x) === i).slice(0, 14), homeLinks: homeLinks.length, homeText: homeText.length,
+    pages: pages.map((p) => `${p.kind}${p.linked ? "" : "*"} ${p.status} ${p.text.length} ${p.url.slice(0, 100)}`), shipping: page("shipping")?.text.slice(0, 260), refund: page("refund")?.text.slice(0, 160),
+    offers: offers.map((o) => `${o.product.title.slice(0, 40)} store:${o.product.available}/${o.product.price} data:${o.offers.slice(0, 4).map((x) => `${x.price}/${String(x.availability).split("/").pop()}`).join(",")}${o.comparable ? "" : " (not compared)"}`),
+  };
   result.coverage = { pages: pages.filter((p) => p.status === 200).length, products: products.length, images: products.reduce((n, p) => n + p.images.filter((i) => i.width).length, 0) };
   result.seconds = Math.round((Date.now() - started) / 100) / 10;
   return result;
 }
 
-/** What a free visitor may see: the counts and the three most serious findings. */
+/** What a free visitor may see: the counts, the three most serious findings and up to three examples of each. */
 export function freeView(r: ScanResult) {
   const { findings, ...rest } = r;
-  return { ...rest, findings: findings.slice(0, 3), hidden: findings.slice(3).map((f) => ({ severity: f.severity })) };
+  const shown = findings.slice(0, 3).map((f) => ({ ...f, evidence: f.evidence.slice(0, 3), moreEvidence: Math.max(0, f.evidence.length - 3) }));
+  const hidden = findings.slice(3).map((f) => ({ severity: f.severity }));
+  const small = findings.find((f) => f.id === "images-too-small");
+  // Never sell a report that adds nothing to the free check.
+  return { ...rest, findings: shown, hidden, smallPhotos: small?.affected ?? 0, fullReportAdds: hidden.length > 0 || Boolean(r.moreProducts) || shown.some((f) => f.moreEvidence > 0) };
 }
