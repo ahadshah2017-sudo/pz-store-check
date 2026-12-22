@@ -135,3 +135,8 @@ test("real store: a broken policy link is reported even when a second link works
   const s = swap(goodStore(), "/", '<a href="/policies/terms-of-service">Terms of service</a>', '<a href="/%22/pages/terms/%22">Terms</a><a href="/policies/terms-of-service">Terms of service</a>');
   const r = await run(s); assert.deepEqual(ids(r), ["terms-policy-one-broken-link"]);
 });
+test("a normal bundle's photos are still checked, a trade listing's are not", async () => {
+  const small = [{ src: "a", width: 300, height: 300 }], s = goodStore();
+  s["/products.json"] = { type: "application/json", body: JSON.stringify({ products: [product("tote"), product("b", { title: "Barista Bundle", images: small }), product("f", { title: "Pastries 6p - Faire", images: small })] }) };
+  const f = (await run(s)).findings.find((x) => x.id === "images-too-small")!; assert.equal(f.affected, 1); assert.match(f.evidence[0].detail, /Barista/);
+});

@@ -167,6 +167,8 @@ export function defaultSocialFindings(social: { url: string; href: string }[]): 
 // ---------- Products ----------
 // Listings that stores keep public for other reasons, such as bundle builders and trade orders. They are rarely sent to Google.
 const NOT_RETAIL = /gift ?card|sample|swatch|insurance|protection|warranty|deposit|donation|free gift|mailer|bundle|build (?:a|your)|custom|mix(?:ed)? (?:&|and) match|wholesale|\bfaire\b|\bcase of\b|subscription/i;
+// Narrower: ordinary bundles do go to Google, so their photos count.
+const TRADE_ONLY = /wholesale|\bfaire\b|mailer|swatch/i;
 export const IMAGE_MIN = 500;
 export const IMAGE_DEADLINE = "2027-01-31";
 const list = (ps: { url: string; detail: string }[]) => ps.slice(0, 8);
@@ -174,7 +176,7 @@ const list = (ps: { url: string; detail: string }[]) => ps.slice(0, 8);
 export function imageFindings(products: Product[]): Finding[] {
   let checked = 0;
   const main: Evidence[] = [], extra: Evidence[] = [];
-  for (const p of products) if (!NOT_RETAIL.test(p.title)) p.images.forEach((i, n) => {
+  for (const p of products) if (!TRADE_ONLY.test(p.title)) p.images.forEach((i, n) => {
     if (!i.width || !i.height) return;
     checked++;
     if (i.width < IMAGE_MIN || i.height < IMAGE_MIN) (n === 0 ? main : extra).push({ url: p.url, detail: `“${p.title}”: ${n === 0 ? "main image" : `image ${n + 1}`} is ${i.width} x ${i.height} pixels` });
