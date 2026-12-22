@@ -9,7 +9,7 @@ function offer(d) {
   box.append(el("h3", d.buy ? "Get the full report for $39" : "The full report opens soon"), el("p", `${extra}, with a list of the pages and products to fix. It reads up to 1,000 products${d.moreProducts ? `, where the free check read ${d.coverage.products}` : ""}. Includes repeat checks for 30 days, so you can see what is fixed.`));
   if (!d.buy) { box.append(mailForm("report", "Get one email when it opens", "Tell me")); return box; }
   const b = el("button", "Buy the report, $39", "btn"), say = el("p", "One payment, not a subscription. You pay on Whop's secure page.", "note"); say.setAttribute("role", "status");
-  b.addEventListener("click", async () => { b.disabled = true; try { const r = await post("/api/checkout", { id: d.id }); if (r.url) { location.assign(r.url); return; } say.textContent = r.error; } catch { say.textContent = "The payment page did not open. You have not been charged. Try again."; } say.className = "err"; b.disabled = false; });
+  b.addEventListener("click", async () => { b.disabled = true; try { const r = await post("/api/checkout", { id: d.id }); if (r.url) { location.assign(r.url); return; } say.textContent = r.detail ? `${r.error} (Test detail: ${r.detail})` : r.error; } catch { say.textContent = "The payment page did not open. You have not been charged. Try again."; } say.className = "err"; b.disabled = false; });
   box.append(b, say); return box;
 }
 form.addEventListener("submit", async (e) => {

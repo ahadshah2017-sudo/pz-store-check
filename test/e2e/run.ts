@@ -14,7 +14,7 @@ await phone.fill("#store", made.host); await phone.click("#ask button"); await p
 assert.equal(await phone.locator(".finding").count(), 3); assert.match(await phone.locator(".offer").innerText(), /\$39/); assert.match(await phone.locator("#result").innerText(), /12 products have a main photo/); say("free check shows three findings and the offer");
 await phone.route("https://whop.com/**", (r: any) => r.fulfill({ contentType: "text/html", body: "stand-in payment page" }));
 await phone.click(".offer .btn"); await phone.waitForURL("https://whop.com/**");
-const c = seen.checkouts[0], id = c.metadata.scan_id; assert.equal(c.plan_id, "plan_report"); assert.equal(c.redirect_url, `${B}/report/?id=${id}`); say("buy button opens Whop with the right product and report");
+const c = seen.checkouts[0], id = c.metadata.scan_id; assert.equal(c.variant_id, "plan_report"); assert.equal(c.redirect_url, `${B}/report/?id=${id}`); say("buy button opens Whop with the right product and report");
 assert.equal((await fetch(`${B}/api/report?id=${id}`)).status, 402); const locked = await (await fetch(`${B}/api/report?id=${id}`)).text(); assert.ok(!locked.includes("findings")); say("unpaid report stays locked");
 assert.equal((await fetch(`${B}/api/report?id=${id}`, { method: "POST" })).status, 402);
 assert.equal((await fetch(`${B}/api/whop`, { method: "POST", body: "{}" })).status, 401); say("a forged payment message is refused");

@@ -39,7 +39,7 @@ test("checkout sends the pinned plan and report id, and only ever leads to Whop"
   const answer = (url: string, status = 200) => (async (u: any, i: any) => { sent = { u, ...i }; return Response.json({ purchase_url: url }, { status }); }) as any;
   assert.equal(await createCheckout(o, answer("https://whop.com/checkout/ch_1/")), "https://whop.com/checkout/ch_1/");
   assert.equal(await createCheckout(o, answer("/checkout/ch_1/")), "https://whop.com/checkout/ch_1/");
-  const b = JSON.parse(sent.body); assert.equal(b.plan_id, PLAN); assert.equal(b.metadata.scan_id, id); assert.equal(b.redirect_url, `https://s.test/report/?id=${id}`);
+  const b = JSON.parse(sent.body); assert.equal(b.variant_id, PLAN); assert.equal(sent.headers["api-version-date"], "2026-12-19"); assert.equal(b.metadata.scan_id, id); assert.equal(b.redirect_url, `https://s.test/report/?id=${id}`);
   for (const bad of ["https://evil.test/", "https://notwhop.com/", "https://whop.com.evil.test/", "http://whop.com/"]) await assert.rejects(createCheckout(o, answer(bad)));
   await assert.rejects(createCheckout(o, answer("https://whop.com/", 401)));
 });

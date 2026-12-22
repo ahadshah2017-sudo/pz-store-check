@@ -30,13 +30,19 @@ export async function recordPayment(kv: KV, event: any, plan: string, now = Date
   return (await kv.create(`paid/${scanId}`, paid)) ? { kind: "unlocked", paid } : { kind: "repeat" };
 }
 
+/** New keys follow Whop's newest rules unless a date is sent. Pinning one keeps a later change at Whop from breaking checkout. */
+export const WHOP_VERSION = "2026-12-19";
+export class WhopError extends Error {}
 export async function createCheckout(o: { base: string; key: string; plan: string; scanId: string; origin: string }, send: typeof fetch = fetch) {
   const r = await send(`${o.base}/checkout_configurations`, {
     method: "POST", signal: AbortSignal.timeout(10_000),
-    headers: { authorization: `Bearer ${o.key}`, "content-type": "application/json" },
-    body: JSON.stringify({ mode: "payment", plan_id: o.plan, metadata: { scan_id: o.scanId }, redirect_url: `${o.origin}/report/?id=${o.scanId}` }),
+    headers: { authorization: `Bearer ${o.key}`, "content-type": "application/json", "api-version-date": WHOP_VERSION },
+    body: JSON.stringify({ mode: "payment", variant_id: o.plan, metadata: { scan_id: o.scanId }, redirect_url: `${o.origin}/report/?id=${o.scanId}` }),
   });
-  if (!r.ok) throw new Error(`Whop answered ${r.status}`);
+  if (!r.ok) {
+    const e: any = await r.json().catch(() => null);
+    throw new WhopError(`Whop answered ${r.status}: ${String(e?.error?.type ?? "")} ${String(e?.error?.message ?? e?.message ?? "").slice(0, 300)}`.trim());
+  }
   const link = new URL((await r.json() as any).purchase_url, "https://whop.com");
   // Send buyers to Whop and nowhere else.
   if (link.protocol !== "https:" || !/(?:^|\.)whop\.com$/.test(link.hostname)) throw new Error("Unexpected checkout address");
