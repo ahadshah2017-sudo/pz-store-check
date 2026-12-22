@@ -31,7 +31,8 @@ export default async (req: Request, context: Context) => {
     const r = await scanStore(String(body?.store ?? ""));
     if (r.status === "completed") send("scan_completed", { platform: r.platform, findings: r.findings.length, problems: r.counts.problem, seconds: r.seconds });
     else send("scan_failed", { reason: r.reasonCode });
-    return reply(internal ? r : freeView(r));
+    // FULL_RESULTS is on only while we test on real stores. It must be off before launch.
+    return reply(internal || env("FULL_RESULTS") === "1" ? { ...r, hidden: [] } : freeView(r));
   } catch (e) {
     if (e instanceof BlockedUrlError) { send("scan_failed", { reason: "address_not_allowed" }); return reply({ error: e.message }, 400); }
     console.error("Scan crashed:", e);

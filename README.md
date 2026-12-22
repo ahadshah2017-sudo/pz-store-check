@@ -9,6 +9,7 @@ Reads a store's public pages and reports what could get its products or account 
 Settings on Netlify (never in the code):
 
 - `SCAN_KEY`: private key that returns every finding and skips analytics
+- `FULL_RESULTS`: `1` shows every finding to everyone. For testing only; remove before launch
 - `POSTHOG_KEY` and `POSTHOG_HOST`: analytics
 
 Each finding is `problem` (conflicts with a published Google rule), `improve` or `confirm` (only the owner can tell).
