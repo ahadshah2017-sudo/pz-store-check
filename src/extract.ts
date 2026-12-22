@@ -1,61 +1,123 @@
-import * as cheerio from "cheerio";
+// Reads pages in a single pass with a streaming parser and never builds a page tree.
+// These pages come from strangers: a tree makes huge or deeply nested pages slow enough to hang the check.
+import { Parser } from "htmlparser2";
 import type { Product } from "./types.ts";
 
+const MAX_TEXT = 300_000;
 export const clean = (s: string) => s.replace(/[\u00a0\s]+/g, " ").trim();
 
-/** Visible text, with a space between blocks so words never run together. */
-export function visibleText(html: string, scope?: string): string {
-  const $ = cheerio.load(html);
-  $("script,style,noscript,template,svg,iframe").remove();
-  $("br,p,div,li,h1,h2,h3,h4,h5,h6,td,th,tr,section,article,address,footer,header").append(" ");
-  const el = scope ? $(scope).first() : $("body");
-  return clean((el.length ? el : $.root()).text());
+const SKIP = new Set(["script", "style", "noscript", "template", "svg", "iframe", "head"]);
+// Everything except inline formatting gets a space around it, so menu links and buttons do not run together.
+const INLINE = new Set(["span", "b", "strong", "i", "em", "u", "s", "small", "sub", "sup", "mark", "font", "abbr", "bdi", "wbr"]);
+type Match = (tag: string, attrs: Record<string, string>) => boolean;
+
+/** Visible text in one pass over the page. No tree is built, so deep nesting or huge menus cannot slow it down. */
+export function visibleText(html: string, scope?: Match): string {
+  const parts: string[] = [];
+  let size = 0, depth = 0, skipAt = 0, scopeAt = scope ? 0 : -1, done = false;
+  const parser = new Parser({
+    onopentag(tag, attrs) {
+      depth++;
+      if (!skipAt && SKIP.has(tag)) skipAt = depth;
+      if (scopeAt === 0 && !done && scope!(tag, attrs)) scopeAt = depth;
+      if (!INLINE.has(tag)) parts.push(" ");
+    },
+    ontext(t) {
+      if (skipAt || scopeAt === 0 || done || size > MAX_TEXT) return;
+      parts.push(t); size += t.length;
+    },
+    onclosetag(tag) {
+      if (skipAt === depth) skipAt = 0;
+      if (scopeAt > 0 && scopeAt === depth) { scopeAt = 0; done = true; }
+      if (!INLINE.has(tag)) parts.push(" ");
+      depth--;
+    },
+  }, { decodeEntities: true, lowerCaseTags: true });
+  parser.end(html);
+  return clean(parts.join(""));
 }
 
+const hasClass = (a: Record<string, string>, c: string) => (a.class ?? "").split(/\s+/).includes(c);
+const MAIN: Match[] = [(_, a) => hasClass(a, "shopify-policy__container"), (t) => t === "main", (_, a) => a.id === "MainContent", (t) => t === "article", (_, a) => hasClass(a, "entry-content")];
+/** The text of the page itself, without its menu and footer. */
 export function mainText(html: string): string {
-  for (const sel of [".shopify-policy__container", "main", "#MainContent", "article", ".entry-content"]) {
-    const $ = cheerio.load(html);
-    if ($(sel).length) { const t = visibleText(html, sel); if (t.length > 80) return t; }
-  }
+  for (const m of MAIN) { const t = visibleText(html, m); if (t.length > 20) return t; }
   return visibleText(html);
 }
 
 export interface Link { href: string; text: string }
-export function links(html: string, base: string): Link[] {
-  const $ = cheerio.load(html);
-  const out: Link[] = [];
-  $("a[href]").each((_, a) => {
-    const raw = ($(a).attr("href") ?? "").trim();
-    if (!raw || raw.startsWith("#") || /^(javascript|data|blob):/i.test(raw)) return;
-    try { out.push({ href: new URL(raw, base).href, text: clean($(a).text() || $(a).attr("aria-label") || $(a).attr("title") || "") }); } catch { /* unreadable link */ }
-  });
-  return out;
+export interface Digest { links: Link[]; raw: string[]; data: string[]; hasForm: boolean; addressText: string }
+const MAX_LINKS = 5000;
+
+export function digest(html: string, base: string): Digest {
+  const d: Digest = { links: [], raw: [], data: [], hasForm: false, addressText: "" };
+  let link: { href: string; label: string; text: string } | null = null;
+  let form: { contact: boolean; other: boolean } | null = null;
+  let data: string[] | null = null, inAddress = 0, skip = 0;
+  const closeLink = () => {
+    if (!link) return;
+    const { href: raw, label, text } = link; link = null;
+    d.raw.push(raw);
+    if (!raw || raw.startsWith("#") || /^(?:javascript|data|blob):/i.test(raw)) return;
+    try { d.links.push({ href: new URL(raw, base).href, text: clean(text || label) }); } catch { /* unreadable link */ }
+  };
+  const closeForm = () => { if (form?.contact && !form.other) d.hasForm = true; form = null; };
+  const parser = new Parser({
+    onopentag(tag, a) {
+      if (tag === "script") data = (a.type ?? "").trim().toLowerCase() === "application/ld+json" ? [] : null;
+      if (tag === "script" || tag === "style" || tag === "svg") skip++;
+      if (tag === "a" && a.href !== undefined && d.raw.length < MAX_LINKS) { closeLink(); link = { href: a.href.trim().slice(0, 2000), label: a["aria-label"] ?? a.title ?? "", text: "" }; }
+      if (tag === "img" && link && a.alt && !link.label) link.label = a.alt;
+      if (tag === "form") { closeForm(); form = { contact: /contact/i.test(a.action ?? ""), other: false }; }
+      if (tag === "textarea" && form) form.contact = true;
+      if (tag === "input" && form && a.name === "form_type" && /customer|localization|product/i.test(a.value ?? "")) form.other = true;
+      if (tag === "address") inAddress++;
+    },
+    ontext(t) {
+      if (data) { data.push(t); return; }
+      if (skip) return;
+      if (link && link.text.length < 300) link.text += t;
+      if (inAddress && d.addressText.length < 1000) d.addressText += t;
+    },
+    onclosetag(tag) {
+      if (tag === "script" && data) { if (d.data.length < 50) d.data.push(data.join("")); data = null; }
+      if ((tag === "script" || tag === "style" || tag === "svg") && skip) skip--;
+      if (tag === "a") closeLink();
+      if (tag === "form") closeForm();
+      if (tag === "address" && inAddress) inAddress--;
+    },
+  }, { decodeEntities: true, lowerCaseTags: true });
+  parser.end(html);
+  closeLink(); closeForm();
+  return d;
 }
+export const links = (html: string, base: string): Link[] => digest(html, base).links;
 
 /** Decodes the e-mail scrambling that Cloudflare adds, so a visible address is not reported as missing. */
 function cloudflareEmails(html: string): string[] {
-  return [...html.matchAll(/(?:data-cfemail="|\/cdn-cgi\/l\/email-protection#)([0-9a-f]{6,})/gi)].map((m) => {
+  return [...html.matchAll(/(?:data-cfemail="|\/cdn-cgi\/l\/email-protection#)([0-9a-f]{6,400})/gi)].map((m) => {
     const b = m[1].match(/../g)!.map((h) => parseInt(h, 16));
     return b.slice(1).map((x) => String.fromCharCode(x ^ b[0])).join("");
   }).filter((e) => e.includes("@"));
 }
 
-const EMAIL = /[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/gi;
+// Every repeat in these patterns has an upper limit. Without one, a hostile page can make a match take minutes.
+const EMAIL = /[a-z0-9._%+-]{1,64}@(?:[a-z0-9-]{1,63}\.){1,4}[a-z]{2,24}/gi;
 const NOT_CONTACT = /@(?:\dx|sentry|.*\.(?:png|jpe?g|webp|gif|svg)$|example\.|domain\.|email\.com$|yourdomain|yourstore)/i;
 
 export interface Contact { emails: string[]; phones: string[]; hasForm: boolean; hasAddress: boolean; social: string[] }
 export function contact(html: string, base: string): Contact {
-  const $ = cheerio.load(html);
+  const d = digest(html, base);
   const text = visibleText(html);
   const emails = new Set<string>();
   const phones = new Set<string>();
-  $("a[href^='mailto:' i]").each((_, a) => {
-    const v = decodeURIComponentSafe(($(a).attr("href") ?? "").slice(7).split("?")[0]).trim().toLowerCase();
+  for (const h of d.raw) if (/^mailto:/i.test(h)) {
+    const v = decodeURIComponentSafe(h.slice(7).split("?")[0]).trim().toLowerCase();
     if (v.includes("@")) emails.add(v);
-  });
+  }
   for (const m of text.match(EMAIL) ?? []) emails.add(m.toLowerCase());
   for (const e of cloudflareEmails(html)) emails.add(e.toLowerCase());
-  $("a[href^='tel:' i]").each((_, a) => { const d = ($(a).attr("href") ?? "").replace(/\D/g, ""); if (d.length >= 7) phones.add(d); });
+  for (const h of d.raw) if (/^tel:/i.test(h)) { const n = h.replace(/\D/g, ""); if (n.length >= 7) phones.add(n); }
   for (const m of text.matchAll(/(?:phone|tel(?:ephone)?|call(?: us)?|whats ?app|mobile|hotline|text us)\b[^0-9+(]{0,25}(\+?\(?\d[\d\s().-]{6,18}\d)/gi)) phones.add(m[1].replace(/\D/g, ""));
   for (const m of text.matchAll(/(?:\+\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g)) phones.add(m[0].replace(/\D/g, ""));
 
@@ -66,12 +128,12 @@ export function contact(html: string, base: string): Contact {
     if (typeof o.email === "string") emails.add(o.email.replace(/^mailto:/i, "").toLowerCase());
     if (typeof o.telephone === "string" && o.telephone.replace(/\D/g, "").length >= 7) phones.add(o.telephone.replace(/\D/g, ""));
   }
-  const social = links(html, base).map((l) => l.href).filter((h) => /^https?:\/\/(?:www\.|m\.)?(?:facebook|instagram|tiktok|x|twitter|youtube|pinterest|linkedin)\.com\/[^?#]/i.test(h) && !/\/(?:sharer|share|intent|pin\/create)/i.test(h));
+  const social = d.links.map((l) => l.href).filter((h) => /^https?:\/\/(?:www\.|m\.)?(?:facebook|instagram|tiktok|x|twitter|youtube|pinterest|linkedin)\.com\/[^?#]/i.test(h) && !/\/(?:sharer|share|intent|pin\/create)/i.test(h));
   return {
     emails: [...emails].filter((e) => !NOT_CONTACT.test(e)),
     phones: [...phones],
-    hasForm: $("form").toArray().some((f) => $(f).find("textarea").length > 0 || /contact/i.test($(f).attr("action") ?? "") && !/customer/i.test($(f).find("input[name=form_type]").attr("value") ?? "")),
-    hasAddress: looksLikeAddress(text) || /"streetAddress":"[^"]{4,}/.test(ldText) || clean($("address").text()).length > 20,
+    hasForm: d.hasForm,
+    hasAddress: looksLikeAddress(text) || /"streetAddress":"[^"]{4,}/.test(ldText) || clean(d.addressText).length > 20,
     social: [...new Set(social)],
   };
 }
@@ -83,13 +145,12 @@ export function looksLikeAddress(t: string): boolean {
     || /\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b/.test(t)
     || /\b[A-Z]{1,2}\d[A-Z\d]?\s\d[A-Z]{2}\b/.test(t)
     || /\b[A-Z]\d[A-Z]\s?\d[A-Z]\d\b/.test(t)
-    || /\b(?:registered (?:office|address)|trade address|our address|mailing address|head office|headquarters)\b[^.]{0,20}[:\-–]?\s*[^.]{12,}/i.test(t)
-    || /\b[\wäöüß.-]*(?:straße|strasse|str\.|weg|platz)\s*\d{1,4}\b/i.test(t);
+    || /\b(?:registered (?:office|address)|trade address|our address|mailing address|head office|headquarters)\b[^.]{0,20}[:\-–]?\s*[^.]{12}/i.test(t)
+    || /\b[\wäöüß.-]{0,40}(?:straße|strasse|str\.|weg|platz)\s*\d{1,4}\b/i.test(t);
 }
 
 type Node = Record<string, any>;
 export function jsonLd(html: string): Node[] {
-  const $ = cheerio.load(html);
   const out: Node[] = [];
   const walk = (n: any, depth = 0) => {
     if (!n || typeof n !== "object" || depth > 6) return;
@@ -99,7 +160,7 @@ export function jsonLd(html: string): Node[] {
     if (n.hasVariant) walk(n.hasVariant, depth + 1);
     if (n.mainEntity) walk(n.mainEntity, depth + 1);
   };
-  $("script[type='application/ld+json']").each((_, s) => { try { walk(JSON.parse($(s).text().trim())); } catch { /* broken data */ } });
+  for (const t of digest(html, "https://x.invalid/").data) try { walk(JSON.parse(t.trim())); } catch { /* broken data */ }
   return out;
 }
 
@@ -145,7 +206,7 @@ export function wooProducts(json: any): Product[] {
     const price = m(p.prices?.price), regular = m(p.prices?.regular_price);
     const range = p.prices?.price_range;
     return {
-      title: clean(cheerio.load(String(p.name ?? "")).text()), url: String(p.permalink ?? ""),
+      title: visibleText(String(p.name ?? "")), url: String(p.permalink ?? ""),
       description: visibleText(`<body>${p.short_description ?? ""} ${p.description ?? ""}</body>`),
       price, compareAt: p.on_sale ? regular : null,
       prices: range ? [m(range.min_amount), m(range.max_amount)].filter((n): n is number => n !== null) : price === null ? [] : [price],

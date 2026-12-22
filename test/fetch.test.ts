@@ -27,3 +27,21 @@ test("a compressed bomb stops at the size limit", async () => {
   const r = await safeFetch(s.url, { allowTestHost: s.host, maxBytes: 100_000 });
   assert.equal(r.body.length, 100_000); assert.equal(r.truncated, true); await s.close();
 });
+test("hostile HTML cannot hang the reader", async () => {
+  const { visibleText, contact, links, jsonLd } = await import("../src/extract.ts");
+  const { placeholderFindings, returnPromiseFindings, returnContentFindings, shippingContentFindings } = await import("../src/rules.ts");
+  const pages = ["<div>".repeat(20_000) + "end", "\ud800".repeat(200_000), "<a href='".repeat(50_000), "&#x".repeat(100_000), "a@".repeat(100_000), "1 ".repeat(200_000), "phone ".repeat(100_000), "A".repeat(500_000), "1420 " + "Aa ".repeat(150_000), "a.".repeat(200_000) + "@", "our address ".repeat(40_000), "<form ".repeat(100_000), "<html ".repeat(100_000), "[insert ".repeat(80_000), "{{ a".repeat(100_000), "30 day ".repeat(80_000), "registered office ".repeat(30_000), "data-cfemail=\"ab".repeat(50_000)];
+  for (const [i, h] of pages.entries()) {
+    const t = performance.now();
+    for (const f of [() => visibleText(h), () => contact(h, "https://a.com"), () => links(h, "https://a.com"), () => jsonLd(h), () => placeholderFindings([{ kind: "home", url: "", status: 200, text: h, html: h, linked: true }]), () => returnPromiseFindings([{ kind: "home", url: "", status: 200, text: h, html: h, linked: true }, { kind: "refund", url: "", status: 200, text: h, html: h, linked: true }]), () => returnContentFindings({ kind: "refund", url: "", status: 200, text: h, html: h, linked: true }, true), () => shippingContentFindings({ kind: "shipping", url: "", status: 200, text: h, html: h, linked: true }, true)]) try { f(); } catch (e) { assert.ok(e instanceof RangeError, String(e)); }
+    assert.ok(performance.now() - t < 2500, `page ${i} took ${Math.round(performance.now() - t)} ms`);
+  }
+});
+test("a whole check of a hostile store ends in reasonable time", async () => {
+  const { scanStore } = await import("../src/scan.ts");
+  for (const body of ["<form ".repeat(300_000), "<html ".repeat(300_000), "Shopify.currency = {".repeat(90_000), "a".repeat(2_900_000), "<a href='/returns'>returns</a>".repeat(60_000)]) {
+    const s = await serve({ "/": { body } }); const t = performance.now();
+    await scanStore(s.url, { allowTestHost: s.host }); await s.close();
+    assert.ok(performance.now() - t < 15_000, body.slice(0, 20) + Math.round(performance.now() - t));
+  }
+});

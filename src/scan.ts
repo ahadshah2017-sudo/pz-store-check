@@ -35,6 +35,16 @@ const looksBlocked = (r: FetchResult) =>
   || Boolean(r.headers["cf-mitigated"]);
 
 export async function scanStore(input: string, options: ScanOptions = {}): Promise<ScanResult> {
+  try { return await runScan(input, options); }
+  catch (e) {
+    // Thrown when a page is nested thousands of levels deep.
+    if (!(e instanceof RangeError)) throw e;
+    return { store: normaliseStoreUrlSafe(input), platform: "other", checkedAt: new Date().toISOString(), seconds: 0, status: "could_not_check", reasonCode: "page_too_complex", reason: "The store's pages are built in a way our check cannot read.", counts: { problem: 0, improve: 0, confirm: 0 }, findings: [], passed: [], notChecked: [], coverage: { pages: 0, products: 0, images: 0 } };
+  }
+}
+const normaliseStoreUrlSafe = (s: string) => { try { return normaliseStoreUrl(s).host; } catch { return ""; } };
+
+async function runScan(input: string, options: ScanOptions): Promise<ScanResult> {
   const started = Date.now();
   const deadline = started + (options.budgetMs ?? 25_000);
   const test = options.allowTestHost;
@@ -62,7 +72,7 @@ export async function scanStore(input: string, options: ScanOptions = {}): Promi
   if (looksBlocked(home) || home.status === 403 || home.status === 429) return stop("blocked", "The store's security settings blocked our check, so we cannot judge it.");
   if (home.status >= 400) return stop("store_error", `The home page answers with error ${home.status}.`);
   const html = home.text;
-  if (/\/password\/?(?:$|\?)/.test(homeUrl) || /<form[^>]+action="\/password"/i.test(html) && X.links(html, homeUrl).length < 15)
+  if (/\/password\/?(?:$|\?)/.test(homeUrl) || /<form[^>]{1,400}action="\/password"/i.test(html) && X.links(html, homeUrl).length < 15)
     return stop("password_page", "The store is behind a password page, so Google and shoppers cannot see it either.");
 
   if (/cdn\.shopify\.com|Shopify\.(?:theme|shop)|\/cdn\/shop\//.test(html) || home.headers["x-shopid"] || /shopify/i.test(home.headers["powered-by"] ?? "")) result.platform = "shopify";
@@ -70,7 +80,7 @@ export async function scanStore(input: string, options: ScanOptions = {}): Promi
 
   const homeText = X.visibleText(html);
   const homeLinks = X.links(html, homeUrl);
-  const lang = (/<html[^>]*\blang=["']?([a-z]{2})/i.exec(html)?.[1] ?? "en").toLowerCase();
+  const lang = (/<html[^>]{0,600}\blang=["']?([a-z]{2})/i.exec(html)?.[1] ?? "en").toLowerCase();
   const english = lang === "en";
   if (!english) result.notChecked.push("The wording of your policies, because this version reads English only.");
   // A page with little text and few links is probably drawn by JavaScript.
@@ -138,7 +148,7 @@ export async function scanStore(input: string, options: ScanOptions = {}): Promi
     if (!r || r.status !== 200) return;
     pages.push({ kind: "product", url: r.url, status: 200, text: X.visibleText(r.text), html: r.text, linked: true });
     // Stores can show a converted currency by visitor location. Only compare like with like.
-    const rate = /Shopify\.currency\s*=\s*\{[^}]*"rate"\s*:\s*"?([\d.]+)/.exec(r.text)?.[1];
+    const rate = /Shopify\.currency\s*=\s*\{[^}]{0,200}"rate"\s{0,3}:\s{0,3}"?([\d.]+)/.exec(r.text)?.[1];
     const comparable = result.platform === "shopify" ? rate !== undefined && Number(rate) === 1 : false;
     offers.push({ product, url: product.url, offers: X.productOffers(r.text), comparable });
   });

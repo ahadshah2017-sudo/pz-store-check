@@ -109,8 +109,8 @@ export function emailConflictFindings(pages: { url: string; contact: Contact }[]
 // ---------- Unfinished content ----------
 const PLACEHOLDERS: [RegExp, string][] = [
   [/lorem ipsum/i, "sample text"],
-  [/\[\s*(?:insert|your|add|enter|company|store|business|link|if applicable|phone|email|address|number|date|name)\b[^\]]{0,80}\]/i, "an unfilled template field"],
-  [/\{\{\s*[\w .|'"]+\}\}/, "an unfilled template field"],
+  [/\[\s{0,3}(?:insert|your|add|enter|company|store|business|link|if applicable|phone|email|address|number|date|name)\b[^\]]{0,80}\]/i, "an unfilled template field"],
+  [/\{\{\s{0,3}[\w .|'"]{1,80}\}\}/, "an unfilled template field"],
   [/\b(?:info|support|contact|hello|name|you|email)@(?:example|yourdomain|yourstore|domain|yourcompany)\.com\b/i, "a sample email address"],
   [/use this (?:text|section) to (?:share|welcome|explain|talk|describe)/i, "default theme text"],
   [/pair text with an image to focus on your chosen product/i, "default theme text"],

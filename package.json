@@ -13,7 +13,7 @@
   },
   "dependencies": {
     "@netlify/functions": "^7.1.1",
-    "cheerio": "^1.2.0",
+    "htmlparser2": "^10.1.0",
     "image-size": "^2.4.0",
     "posthog-node": "^6.13.3"
   },
