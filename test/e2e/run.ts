@@ -1,0 +1,34 @@
+/** node test/e2e/run.ts [folder for pictures]. Needs Chrome and the playwright package. */
+import assert from "node:assert/strict"; import { createRequire } from "node:module";
+import { close, made, seen, webhook } from "./server.ts";
+const { chromium } = createRequire(process.env.PLAYWRIGHT_FROM ?? import.meta.url)("playwright");
+const out = process.argv[2], B = `http://localhost:${process.env.PORT ?? 8899}`;
+const br = await chromium.launch({ executablePath: "/usr/bin/google-chrome", args: ["--no-sandbox"] });
+const phone = await br.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 }), errors: string[] = [];
+phone.on("console", (m: any) => { if (m.type() === "error" && !/status of (400|402|404)/.test(m.text())) errors.push(m.text()); }); phone.on("pageerror", (e: any) => errors.push(String(e)));
+const shot = (n: string, fullPage = true) => (out ? phone.screenshot({ path: `${out}/${n}.png`, fullPage }) : null);
+const noSideScroll = async (w: string) => assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${w} scrolls sideways`);
+const say = (s: string) => console.log("ok  " + s);
+await phone.goto(B + "/?from=tiktok"); await phone.evaluate(() => document.fonts.ready); await noSideScroll("home"); await shot("1-home");
+await phone.fill("#store", made.host); await phone.click("#ask button"); await phone.waitForSelector(".offer"); await noSideScroll("results"); await shot("2-results");
+assert.equal(await phone.locator(".finding").count(), 3); assert.match(await phone.locator(".offer").innerText(), /\$39/); assert.match(await phone.locator("#result").innerText(), /12 products have a main photo/); say("free check shows three findings and the offer");
+await phone.route("https://whop.com/**", (r: any) => r.fulfill({ contentType: "text/html", body: "stand-in payment page" }));
+await phone.click(".offer .btn"); await phone.waitForURL("https://whop.com/**");
+const c = seen.checkouts[0], id = c.metadata.scan_id; assert.equal(c.plan_id, "plan_report"); assert.equal(c.redirect_url, `${B}/report/?id=${id}`); say("buy button opens Whop with the right product and report");
+assert.equal((await fetch(`${B}/api/report?id=${id}`)).status, 402); const locked = await (await fetch(`${B}/api/report?id=${id}`)).text(); assert.ok(!locked.includes("findings")); say("unpaid report stays locked");
+assert.equal((await fetch(`${B}/api/report?id=${id}`, { method: "POST" })).status, 402);
+assert.equal((await fetch(`${B}/api/whop`, { method: "POST", body: "{}" })).status, 401); say("a forged payment message is refused");
+await phone.goto(c.redirect_url + "&payment=pay_1&status=succeeded"); await phone.waitForSelector("text=Unlocking your report"); await phone.waitForTimeout(1500); assert.equal(await phone.locator(".finding").count(), 0); say("an address claiming 'paid' unlocks nothing by itself");
+assert.equal((await webhook(id)).status, 200); assert.equal((await webhook(id)).status, 200);
+await phone.waitForSelector("text=Checked just now.", { timeout: 60_000 }); await noSideScroll("report"); await shot("3-report");
+const full = await (await fetch(`${B}/api/report?id=${id}`)).json(); assert.ok(full.paid && full.deep); assert.equal(full.coverage.products, 140);
+const img = full.findings.find((f: any) => f.id === "images-too-small"); assert.equal(img.affected, 16); assert.equal(img.evidence.length, 16); say("paid report opens by itself, reads all 140 products and lists all 16 small photos");
+assert.equal(await phone.locator(".finding").count(), full.findings.length); assert.ok(!phone.url().includes("payment="));
+await phone.click("text=Check again"); await phone.waitForSelector("text=Checked just now."); say("repeat check works");
+await phone.goto(B + "/report/?id=" + "A".repeat(24)); await phone.waitForSelector("text=Report not found"); say("an unknown report link says so");
+await phone.goto(c.redirect_url + "&payment=pay_1&status=failed"); await phone.waitForSelector("text=did not go through"); say("a failed payment says so");
+seen.switches.WHOP_API_KEY = ""; await phone.goto(B); await phone.fill("#store", made.host); await phone.click("#ask button"); await phone.waitForSelector(".offer"); assert.match(await phone.locator(".offer").innerText(), /opens soon/); await phone.fill(".offer input", "Owner@Example.com"); await phone.click(".offer button"); await phone.waitForSelector("text=Saved."); say("before Whop is connected, the offer collects an email instead");
+await phone.fill("#store", "127.0.0.2"); await phone.click("#ask button"); await phone.waitForSelector("text=could not check this store"); say("a private address is refused with a clear message");
+for (const p of ["privacy", "terms", "refunds"]) { await phone.goto(`${B}/${p}/`); await noSideScroll(p); if (p === "privacy") await shot("4-privacy"); }
+const desk = await br.newPage({ viewport: { width: 1280, height: 860 } }); await desk.goto(B); await desk.evaluate(() => document.fonts.ready); if (out) await desk.screenshot({ path: `${out}/5-desktop.png`, fullPage: true });
+assert.deepEqual(errors, []); say("no errors in the browser"); await br.close(); await close(); process.exit(0);

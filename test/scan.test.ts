@@ -140,3 +140,10 @@ test("a normal bundle's photos are still checked, a trade listing's are not", as
   s["/products.json"] = { type: "application/json", body: JSON.stringify({ products: [product("tote"), product("b", { title: "Barista Bundle", images: small }), product("f", { title: "Pastries 6p - Faire", images: small })] }) };
   const f = (await run(s)).findings.find((x) => x.id === "images-too-small")!; assert.equal(f.affected, 1); assert.match(f.evidence[0].detail, /Barista/);
 });
+test("the paid check reads later catalogue pages and stops when a store repeats itself", async () => {
+  const s = goodStore(); const many = Array.from({ length: 100 }, (_, i) => product(`bag-${i}`, { title: `Canvas Bag, Number ${i}` }));
+  s["/products.json"] = { type: "application/json", body: JSON.stringify({ products: many }) };
+  const free = await run(s); assert.equal(free.coverage.products, 100); assert.ok(free.moreProducts); assert.ok(freeView(free).fullReportAdds); assert.ok(free.notChecked.some((n) => /after the first 100/.test(n)));
+  const site = await serve(s); const deep = await scanStore(site.url, { allowTestHost: site.host, deep: true }); await site.close();
+  assert.equal(deep.coverage.products, 100); assert.ok(!deep.moreProducts); assert.equal(site.hits.filter((h) => h === "/products.json").length, 2);
+});

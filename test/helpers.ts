@@ -1,6 +1,6 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-export type Routes = Record<string, { status?: number; type?: string; headers?: Record<string, string>; body?: string | Buffer | ((host: string) => string) }>;
+export type Routes = Record<string, { status?: number; type?: string; headers?: Record<string, string>; body?: string | Buffer | ((host: string, url: string) => string) }>;
 export async function serve(routes: Routes) {
   const hits: string[] = [];
   const s = http.createServer((q, r) => {
@@ -8,7 +8,7 @@ export async function serve(routes: Routes) {
     const x = routes[path];
     if (!x) { r.writeHead(404, { "content-type": "text/html" }); r.end("<h1>Not found</h1>"); return; }
     r.writeHead(x.status ?? 200, { "content-type": x.type ?? "text/html; charset=utf-8", ...x.headers });
-    r.end(typeof x.body === "function" ? x.body(q.headers.host!) : x.body ?? "");
+    r.end(typeof x.body === "function" ? x.body(q.headers.host!, q.url!) : x.body ?? "");
   });
   await new Promise<void>((ok) => s.listen(0, "127.0.0.1", ok));
   const host = `127.0.0.1:${(s.address() as AddressInfo).port}`;

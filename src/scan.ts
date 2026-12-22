@@ -4,7 +4,9 @@ import * as X from "./extract.ts";
 import * as R from "./rules.ts";
 import type { Finding, Page, Product, ScanResult } from "./types.ts";
 
-export interface ScanOptions { budgetMs?: number; allowTestHost?: string }
+/** deep: the paid report, which reads the whole catalogue up to PRODUCT_LIMIT and more product pages. */
+export const PRODUCT_LIMIT = 1000;
+export interface ScanOptions { deep?: boolean; budgetMs?: number; allowTestHost?: string }
 
 const KINDS: [string, RegExp, RegExp][] = [
   // kind, words in the address, words in the link text
@@ -152,28 +154,40 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
   if (missedPages > 0) { reliable = false; result.notChecked.push("Some policy or contact pages did not load, so a page we call missing may exist."); }
 
   // ---- Products ----
-  let products: Product[] = [];
-  if (result.platform === "shopify") {
-    const r = await get(`${origin}/products.json?limit=100`, { accept: "application/json", maxBytes: 6_000_000, timeoutMs: 10_000 });
-    if (r?.status === 200 && !r.truncated) try { products = X.shopifyProducts(JSON.parse(r.text), origin); } catch { /* not JSON */ }
-  } else if (result.platform === "woocommerce") {
-    const r = await get(`${origin}/wp-json/wc/store/v1/products?per_page=60`, { accept: "application/json", maxBytes: 6_000_000, timeoutMs: 10_000 });
-    if (r?.status === 200 && !r.truncated) try { products = X.wooProducts(JSON.parse(r.text)); } catch { /* not JSON */ }
+  const products: Product[] = [];
+  const deep = Boolean(options.deep), per = 100, seen = new Set<string>();
+  let morePossible = false;
+  if (result.platform !== "other") for (let page = 1; page <= (deep ? PRODUCT_LIMIT / per : 1); page++) {
+    const url = result.platform === "shopify" ? `${origin}/products.json?limit=${per}&page=${page}` : `${origin}/wp-json/wc/store/v1/products?per_page=${per}&page=${page}`;
+    const r = await get(url, { accept: "application/json", maxBytes: 6_000_000, timeoutMs: 10_000 });
+    let batch: Product[] = [], full = false;
+    if (r?.status === 200 && !r.truncated) try {
+      const data = JSON.parse(r.text);
+      batch = result.platform === "shopify" ? X.shopifyProducts(data, origin) : X.wooProducts(data);
+      full = (Array.isArray(data) ? data : data?.products ?? []).length >= per;
+    } catch { /* not JSON */ }
+    else if (page > 1 && r?.status !== 400) morePossible = true; // a later page failed, so say the list may be incomplete
+    // A store that ignores the page number would send the same products again.
+    const fresh = batch.filter((p) => !seen.has(p.url)); fresh.forEach((p) => seen.add(p.url)); products.push(...fresh);
+    if (!full || !fresh.length) break;
+    if (page === (deep ? PRODUCT_LIMIT / per : 1)) morePossible = true;
   }
+  result.deep = deep; result.moreProducts = morePossible;
   if (!products.length) result.notChecked.push(result.platform === "other" ? "Your products. This version reads Shopify and WooCommerce catalogues." : "Your products, because the store's public catalogue did not open.");
 
-  if (products.length >= (result.platform === "woocommerce" ? 60 : 100)) result.notChecked.push(`Products after the first ${products.length}.`);
+  if (morePossible) result.notChecked.push(`Products after the first ${products.length.toLocaleString("en-US")}.`);
 
   // Shopify gives image sizes. For other stores, read just enough of a sample of files to learn theirs.
-  const unsized = products.flatMap((p) => p.images.slice(0, 1)).filter((i) => !i.width && /^https?:/.test(i.url)).slice(0, 24);
-  await pool(unsized, 6, async (img) => {
+  const noSize = products.flatMap((p) => p.images.slice(0, 1)).filter((i) => !i.width && /^https?:/.test(i.url)), unsized = noSize.slice(0, deep ? 200 : 24);
+  if (noSize.length > unsized.length) result.notChecked.push(`The photo size of ${noSize.length - unsized.length} products.`);
+  await pool(unsized, deep ? 10 : 6, async (img) => {
     const r = await get(img.url, { accept: "image/*", range: "bytes=0-65535", maxBytes: 65_536, timeoutMs: 5000 });
     if (r && (r.status === 200 || r.status === 206)) try { const d = imageSize(r.body); img.width = d.width; img.height = d.height; } catch { /* unknown format */ }
   });
 
   // ---- A few product pages ----
   const candidates = products.filter((p) => p.url && p.price);
-  const sample = [...new Set([candidates[0], candidates[Math.floor(candidates.length / 2)], candidates.at(-1), candidates.find((p) => p.compareAt), candidates.find((p) => p.available === false)])].filter((p): p is Product => Boolean(p)).slice(0, 5);
+  const sample = [...new Set([candidates[0], candidates[Math.floor(candidates.length / 2)], candidates.at(-1), candidates.find((p) => p.compareAt), candidates.find((p) => p.available === false), ...(deep ? candidates.filter((_, i) => i % Math.max(1, Math.floor(candidates.length / 10)) === 0) : [])])].filter((p): p is Product => Boolean(p)).slice(0, deep ? 15 : 5);
   const offers: R.PageOffer[] = [];
   await pool(sample, 3, async (product) => {
     const r = await get(product.url);
@@ -222,8 +236,12 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
   return result;
 }
 
-/** What a free visitor may see: the counts and the three most serious findings. */
+/** What a free visitor may see: the counts, the three most serious findings and up to three examples of each. */
 export function freeView(r: ScanResult) {
   const { findings, ...rest } = r;
-  return { ...rest, findings: findings.slice(0, 3), hidden: findings.slice(3).map((f) => ({ severity: f.severity })) };
+  const shown = findings.slice(0, 3).map((f) => ({ ...f, evidence: f.evidence.slice(0, 3), moreEvidence: Math.max(0, f.evidence.length - 3) }));
+  const hidden = findings.slice(3).map((f) => ({ severity: f.severity }));
+  const small = findings.find((f) => f.id === "images-too-small");
+  // Never sell a report that adds nothing to the free check.
+  return { ...rest, findings: shown, hidden, smallPhotos: small?.affected ?? 0, fullReportAdds: hidden.length > 0 || Boolean(r.moreProducts) || shown.some((f) => f.moreEvidence > 0) };
 }

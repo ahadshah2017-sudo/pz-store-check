@@ -24,5 +24,9 @@ export interface ScanResult {
   status: "completed" | "could_not_check"; reason?: string; reasonCode?: string;
   counts: { problem: number; improve: number; confirm: number };
   findings: Finding[]; passed: string[]; notChecked: string[];
+  /** True for the paid report's fuller check. */
+  deep?: boolean;
+  /** True when the store has products this check did not read. */
+  moreProducts?: boolean;
   coverage: { pages: number; products: number; images: number };
 }

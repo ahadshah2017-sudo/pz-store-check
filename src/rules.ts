@@ -171,7 +171,7 @@ const NOT_RETAIL = /gift ?card|sample|swatch|insurance|protection|warranty|depos
 const TRADE_ONLY = /wholesale|\bfaire\b|mailer|swatch/i;
 export const IMAGE_MIN = 500;
 export const IMAGE_DEADLINE = "2027-01-31";
-const list = (ps: { url: string; detail: string }[]) => ps.slice(0, 8);
+const list = (ps: { url: string; detail: string }[]) => ps.slice(0, 300);
 
 export function imageFindings(products: Product[]): Finding[] {
   let checked = 0;
