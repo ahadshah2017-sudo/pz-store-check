@@ -10,6 +10,7 @@ for (const s of process.argv.slice(2)) {
       out.push(`- **${f.severity} / ${f.id}** ${f.title}${f.affected ? ` [${f.affected}/${f.outOf ?? "?"}]` : ""}`);
       for (const e of f.evidence.slice(0, 3)) out.push(`  - ${e.detail.slice(0, 220)} <${e.url}>`);
     }
+    if ((r as any).debug) out.push("<details><summary>what it saw</summary>\n\n```\n" + JSON.stringify((r as any).debug, null, 1).replace(/```/g, "") + "\n```\n</details>\n");
     out.push(`- passed: ${r.passed.join("; ") || "none"}`, `- not checked: ${r.notChecked.join(" ") || "nothing"}`);
   } catch (e) { out.push(`### ${s}: CRASHED: ${(e as Error).stack?.slice(0, 600)}`); }
 }

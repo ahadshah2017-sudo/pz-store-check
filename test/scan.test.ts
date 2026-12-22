@@ -77,3 +77,42 @@ test("a long catalogue says where the check stopped", async () => {
   const s = goodStore(); s["/products.json"].body = JSON.stringify({ products: Array.from({ length: 100 }, () => product("tote")) });
   assert.ok((await run(s)).notChecked.includes("Products after the first 100."));
 });
+
+// Each of these was a wrong finding on a real store on 22 December 2026.
+const swap = (s: Routes, path: string, from: string | RegExp, to: string) => { s[path] = { body: (s[path].body as string).replace(from, to) }; return s; };
+const long = "You can return any unused bag within 30 days of delivery. Email us to start a return and we will send a prepaid label. We refund your original payment method within 5 business days of getting the bag back.";
+test("real store: a scrambled e-mail address is not template text", async () => {
+  assert.deepEqual(ids(await run(swap(goodStore(), "/pages/contact", "Email help@oakfieldbags.com", "Email [email protected] or"))), []);
+  assert.deepEqual(ids(await run(swap(goodStore(), "/pages/contact", "Email help@oakfieldbags.com", "Email [your email here] or"))), ["placeholder-text"]);
+});
+test("real store: an empty cart drawer is not mistaken for the policy", async () => {
+  const s = swap(goodStore(), "/", '/policies/refund-policy"', '/pages/returns"');
+  s["/pages/returns"] = { body: `<html lang=en><body><main>Your basket is currently empty. Continue shopping</main><div class="rte"><h1>Returns</h1><p>${long}</p></div></body></html>` };
+  assert.deepEqual(ids(await run(s)), []);
+});
+test("real store: a returns page drawn by JavaScript is not called empty when a full policy exists", async () => {
+  const s = swap(goodStore(), "/", '/policies/refund-policy"', '/pages/returns"'); s["/pages/returns"] = { body: "<html lang=en><body><main>Still have questions? Contact us</main></body></html>" };
+  assert.deepEqual(ids(await run(s)), []);
+  delete s["/policies/refund-policy"];
+  const r = await run(s); assert.deepEqual(ids(r), ["refund-policy-unreadable"]); assert.equal(r.findings.find((f) => f.id === "refund-policy-unreadable")!.severity, "confirm");
+});
+test("real store: a web designer's e-mail in the footer is not a second business", async () => {
+  assert.deepEqual(ids(await run(swap(goodStore(), "/", "</footer>", '<a href="mailto:info@designstudio.com">Site by Design Studio</a></footer>'))), []);
+});
+test("real store: policies kept inside an FAQ are reported as such, not as missing", async () => {
+  const s = swap(goodStore(), "/", /<a href="\/policies\/(?:refund|shipping)-policy">.*?<\/a>/g, ""); s["/"] = { body: (s["/"].body as string).replace("<footer>", '<footer><a href="/pages/faq">FAQ</a>') };
+  delete s["/policies/refund-policy"]; delete s["/policies/shipping-policy"]; s["/pages/faq"] = { body: shell(`<h1>FAQ</h1><p>Can I return a bag? ${long}</p><p>How long does shipping take? 3 to 5 days.</p>`) };
+  const r = await run(s); assert.deepEqual(ids(r), ["refund-policy-in-help", "shipping-policy-in-help"]); assert.ok(r.findings.filter((f) => f.id !== "no-https").every((f) => f.severity === "confirm"));
+});
+test("real store: a returns portal on another website is not called missing", async () => {
+  const s = swap(goodStore(), "/", 'href="/policies/refund-policy"', 'href="https://oakfield.loopreturns.com/"'); delete s["/policies/refund-policy"];
+  assert.deepEqual(ids(await run(s)), ["refund-policy-offsite"]);
+});
+test("real store: bundle builders and trade listings are not priced-at-zero errors", async () => {
+  const s = goodStore(); s["/products.json"] = { type: "application/json", body: JSON.stringify({ products: [product("tote"), product("b", { title: "Custom Mixed Bundle - 8 boxes", price: "0.00", images: [] }), product("f", { title: "PB Cereal Faire 1 case", images: [] })] }) };
+  assert.deepEqual(ids(await run(s)), []);
+});
+test("real store: a small extra image ranks below a small main image", async () => {
+  const s = goodStore(); s["/products.json"] = { type: "application/json", body: JSON.stringify({ products: [product("tote", { images: [{ src: "a", width: 1600, height: 1600 }, { src: "b", width: 234, height: 234 }] })] }) };
+  const r = await run(s); assert.deepEqual(ids(r), ["extra-images-too-small"]); assert.equal(r.findings.find((f) => f.id === "extra-images-too-small")!.severity, "improve");
+});

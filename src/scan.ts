@@ -90,8 +90,16 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
   const site = (h: string) => h.replace(/^www\./, "");
   const pages: Page[] = [{ kind: "home", url: homeUrl, status: 200, text: homeText, html, linked: true }];
   let missedPages = 0;
+  // Returns portals and help desks often live on another address.
+  const offsite: Record<string, string> = {};
+  const rootOf = site(new URL(origin).host).split(".").slice(-2).join(".");
+  for (const l of homeLinks) {
+    const u = new URL(l.href);
+    if (!/^https?:$/.test(u.protocol) || l.text.length > 60 || (site(u.host) === site(new URL(origin).host))) continue;
+    for (const [kind, , inText] of KINDS) if (kind !== "contact" && inText.test(l.text) && (u.host.endsWith(rootOf) || /return|loop|narvar|gorgias|zendesk|help|support|aftership|happyreturns|reshop|corso/i.test(u.host))) offsite[kind] ??= l.href;
+  }
   await pool(KINDS, 5, async ([kind, inPath, inText]) => {
-    const local = homeLinks.filter((l) => { const u = new URL(l.href); return site(u.host).endsWith(site(new URL(origin).host).split(".").slice(-2).join(".")) && !/\/(?:products?|collections?|blogs?|cart|account)\//i.test(u.pathname); });
+    const local = homeLinks.filter((l) => { const u = new URL(l.href); return site(u.host) === site(new URL(origin).host) && !/\/(?:products?|collections?|blogs?|cart|account)\//i.test(u.pathname); });
     const score = (l: X.Link) => (inPath.test(new URL(l.href).pathname) ? 2 : 0) + (inText.test(l.text) && l.text.length < 60 ? 2 : 0) + (/polic(?:y|ies)/i.test(l.href + l.text) ? 1 : 0);
     const linked = local.map((l) => ({ l, s: score(l) })).filter((x) => x.s >= 2).sort((a, b) => b.s - a.s);
     const tried = new Set<string>();
@@ -101,8 +109,9 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
       tried.add(u);
       const r = await get(u);
       if (!r || r.status === 403 || r.status === 429 || r.status >= 500 || looksBlocked(r)) { missedPages++; continue; }
-      pages.push({ kind, url: r.url, status: r.status, text: r.status === 200 ? X.mainText(r.text) : "", html: r.text, linked: true });
-      if (r.status === 200) return;
+      const text = r.status === 200 ? X.mainText(r.text) : "";
+      pages.push({ kind, url: r.url, status: r.status, text, html: r.text, linked: true, native: /shopify-policy__container/.test(r.text) });
+      if (r.status === 200 && (text.length >= 150 || kind === "contact")) return;
     }
     // Not linked. Look at the usual address so "missing" and "hard to find" are told apart.
     const guesses = result.platform === "shopify" ? SHOPIFY_PATHS[kind] : COMMON_PATHS[kind];
@@ -111,12 +120,24 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
       const r = await get(origin + p, { timeoutMs: 5000 });
       if (!r) { missedPages++; continue; }
       if (r.status === 200 && new URL(r.url).pathname.replace(/\/$/, "").endsWith(p.replace(/\/$/, "").split("/").pop()!)) {
-        pages.push({ kind, url: r.url, status: 200, text: X.mainText(r.text), html: r.text, linked: false });
+        const text = X.mainText(r.text);
+        const thin = pages.find((x) => x.kind === kind && x.status === 200);
+        // The linked page was nearly empty. Judge the fuller copy, and keep the credit for having a link.
+        if (thin && text.length > thin.text.length) Object.assign(thin, { url: r.url, text, html: r.text, native: true });
+        else if (!thin) pages.push({ kind, url: r.url, status: 200, text, html: r.text, linked: false, native: true });
         return;
       }
       if (r.status === 403 || r.status === 429 || r.status >= 500) missedPages++;
     }
   });
+  // A help or FAQ page can hold terms that have no page of their own.
+  if (["refund", "shipping"].some((k) => !pages.some((p) => p.kind === k && p.status === 200 && p.linked))) {
+    const help = homeLinks.filter((l) => site(new URL(l.href).host) === site(new URL(origin).host) && (/\/(?:faqs?|help|support|customer-(?:service|care)|frequently-asked)/i.test(new URL(l.href).pathname) || /^(?:faqs?|help(?: cent(?:er|re))?|support|customer (?:service|care)|frequently asked questions.*)$/i.test(l.text)));
+    for (const u of [...new Set(help.map((l) => l.href.split("#")[0]))].slice(0, 2)) {
+      const r = await get(u, { timeoutMs: 5000 });
+      if (r?.status === 200) pages.push({ kind: "help", url: r.url, status: 200, text: X.mainText(r.text), html: r.text, linked: true });
+    }
+  }
   if (missedPages > 0) { reliable = false; result.notChecked.push("Some policy or contact pages did not load, so a page we call missing may exist."); }
 
   // ---- Products ----
@@ -165,11 +186,11 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
   const social = contactPages.flatMap((c) => c.contact.social.map((href) => ({ url: c.url, href })));
   const groups: [string, Finding[]][] = [
     ["Secure connection", R.httpsFinding(homeUrl)],
-    ["Policies are published and linked", R.policyFindings(pages, homeUrl, reliable)],
+    ["Policies are published and linked", R.policyFindings(pages, homeUrl, reliable, offsite)],
     ...(english && page("refund") ? [["Return policy gives clear terms", R.returnContentFindings(page("refund"), english)] as [string, Finding[]], ["Return promises match the policy", R.returnPromiseFindings(pages)] as [string, Finding[]]] : []),
     ...(english && page("shipping") ? [["Shipping policy gives delivery times", R.shippingContentFindings(page("shipping"), english)] as [string, Finding[]]] : []),
     ["Contact details", R.contactFindings(merged, homeUrl, page("contact"), reliable)],
-    ["One business identity", R.emailConflictFindings(contactPages, new URL(origin).host)],
+    ["One business identity", R.emailConflictFindings(contactPages.filter((c) => c.url !== homeUrl), new URL(origin).host)],
     ["No unfinished text", R.placeholderFindings(pages)],
     ["Social links", R.defaultSocialFindings([...new Map(social.map((s) => [s.href, s])).values()])],
     ...(products.length ? [["Product images", R.imageFindings(products)], ["Product titles", R.titleFindings(products)], ["Prices", R.priceFindings(products)]] as [string, Finding[]][] : []),
@@ -180,6 +201,11 @@ async function runScan(input: string, options: ScanOptions): Promise<ScanResult>
   result.passed = groups.filter((g) => !g[1].length).map((g) => g[0]);
   for (const f of result.findings) result.counts[f.severity]++;
   if (!reliable && !missedPages) result.notChecked.push("This store draws its pages with JavaScript, so some text may be hidden from our check.");
+  if (process.env.SCAN_DEBUG) (result as any).debug = {
+    links: homeLinks.filter((l) => /return|refund|ship|deliver|terms|privacy|polic|faq|help|support|contact/i.test(l.text + l.href)).map((l) => `${l.text.slice(0, 40)} -> ${l.href.slice(0, 110)}`).filter((x, i, a) => a.indexOf(x) === i).slice(0, 14), homeLinks: homeLinks.length, homeText: homeText.length,
+    pages: pages.map((p) => `${p.kind}${p.linked ? "" : "*"} ${p.status} ${p.text.length} ${p.url.slice(0, 100)}`), shipping: page("shipping")?.text.slice(0, 260), refund: page("refund")?.text.slice(0, 160),
+    offers: offers.map((o) => `${o.product.title.slice(0, 40)} store:${o.product.available}/${o.product.price} data:${o.offers.slice(0, 4).map((x) => `${x.price}/${String(x.availability).split("/").pop()}`).join(",")}${o.comparable ? "" : " (not compared)"}`),
+  };
   result.coverage = { pages: pages.filter((p) => p.status === 200).length, products: products.length, images: products.reduce((n, p) => n + p.images.filter((i) => i.width).length, 0) };
   result.seconds = Math.round((Date.now() - started) / 100) / 10;
   return result;
