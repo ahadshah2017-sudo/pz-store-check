@@ -2,7 +2,7 @@
 import { cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const e = process.env, launch = e.LAUNCHED === "1";
-const need = { CONTACT_EMAIL: "[contact email to be added]", OPERATOR: "[business owner's name to be added]", SITE_URL: "https://pz-store-check.netlify.app" };
+const need = { CONTACT_EMAIL: "[contact email to be added]", OPERATOR: "[business owner's name to be added]", SITE_URL: "https://stayslisted.netlify.app" };
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
 const missing = Object.keys(need).filter((k) => !e[k]);
 // The site must not open to the public with blanks in its legal pages.
@@ -16,6 +16,9 @@ for (const f of readdirSync("dist", { recursive: true }) as string[]) if (f.ends
   writeFileSync(join("dist", f), h);
 }
 rmSync("dist/_parts", { recursive: true });
+const url = (e.SITE_URL || need.SITE_URL).replace(/\/$/, "");
+writeFileSync("dist/robots.txt", launch ? `User-agent: *\nDisallow: /report/\nDisallow: /api/\nSitemap: ${url}/sitemap.xml\n` : "User-agent: *\nDisallow: /\n");
+writeFileSync("dist/sitemap.xml", `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${["/", "/privacy/", "/terms/", "/refunds/"].map((p) => `<url><loc>${url}${p}</loc></url>`).join("")}</urlset>\n`);
 writeFileSync("dist/_headers", `/*
   Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; img-src 'self' data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'
   X-Content-Type-Options: nosniff

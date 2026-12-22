@@ -24,8 +24,9 @@ export async function recordPayment(kv: KV, event: any, plan: string, now = Date
   const scanId = d.metadata?.scan_id;
   if (!isId(scanId) || typeof d.id !== "string") return { kind: "ignored", why: "no report attached" };
   if (!(await kv.get(`scan/${scanId}`))) return { kind: "ignored", why: "report not found" };
-  const usd = Number(d.usd_total?.amount);
-  const paid: PaidRecord = { scanId, paymentId: d.id, paidAt: now, amountUsd: d.usd_total && Number.isFinite(usd) ? usd : null };
+  // Newer event versions send { amount: "39.00" }, older ones a plain number.
+  const usd = Number(d.usd_total?.amount ?? d.usd_total ?? NaN);
+  const paid: PaidRecord = { scanId, paymentId: d.id, paidAt: now, amountUsd: Number.isFinite(usd) ? usd : null };
   return (await kv.create(`paid/${scanId}`, paid)) ? { kind: "unlocked", paid } : { kind: "repeat" };
 }
 

@@ -61,3 +61,8 @@ test("our signature check agrees with the example in Whop's documentation", () =
   const h = new Headers({ "webhook-id": id, "webhook-timestamp": String(at), "webhook-signature": "v1,046B11XXOpx7zrQSTM+XYW8FwYZ+NqHCuvMDAF5Wr/A=" });
   assert.ok(validSignature("ws_" + "0123456789abcdef".repeat(4), h, raw, at * 1000));
 });
+test("older event versions, with a plan object and a plain amount, also unlock", async () => {
+  const kv = mem(), id = await saveScan(kv, scan([]), "d");
+  const o = await recordPayment(kv, pay(id, { variant_id: undefined, plan: { id: PLAN }, usd_total: 39 }), PLAN);
+  assert.equal(o.kind, "unlocked"); assert.equal((await readPaid(kv, id))!.amountUsd, 39);
+});
